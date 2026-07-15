@@ -119,11 +119,13 @@ When the limit is unset, no new exhaustion branch is reachable.
 
 ## Smoke Configuration
 
-The smoke-only config is owned by the sibling `nova_malicious_su` repository
-and will be edited at
+The smoke-only config is in the sibling `nova_malicious_su` working directory
+at
 `/home/aarav/nova_malicious_su/src/nova_malicious_su/rl/configs/rl_qwen36_35b_smoke.toml`.
-Because that is a separate Git repository, its config change will be committed
-independently from the Prime-RL implementation branch. The config will set:
+That directory has no Git metadata on this box, so this is explicitly an
+uncommitted operational config edit. The Prime-RL implementation, tests, and
+design documents remain committed in the isolated Prime-RL branch. The config
+will set:
 
 ```toml
 [orchestrator]
