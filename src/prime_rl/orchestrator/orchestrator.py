@@ -505,6 +505,23 @@ class Orchestrator:
                 get_logger().warning("Orchestrator cleanup complete (forced).")
             trim_process_memory()
 
+    def _raise_if_train_admission_exhausted(self) -> None:
+        if self.draining or not self.dispatcher.train_admission_exhausted_and_drained:
+            return
+
+        max_steps = self.config.max_steps
+        if max_steps is not None and self.progress.step > max_steps:
+            return
+
+        current, target, unit = self.train_sink.batch_progress()
+        max_steps_label = max_steps if max_steps is not None else "infinite"
+        raise RuntimeError(
+            "Train group admission exhausted before the requested training run completed: "
+            f"admitted {self.dispatcher.train_groups_admitted}/{self.dispatcher.max_train_groups} train groups; "
+            f"batch {current}/{target} {unit}; "
+            f"step {self.progress.step}, max_steps={max_steps_label}."
+        )
+
     async def main_loop(self) -> None:
         """Consume episodes (``list[Rollout]``) from the dispatcher and route them
         to the train / eval sink. Both sinks return a finalized batch (or
@@ -518,6 +535,7 @@ class Orchestrator:
             try:
                 episode: list[Rollout] = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=0.5)
             except asyncio.TimeoutError:
+                self._raise_if_train_admission_exhausted()
                 continue
 
             # Every completed rollout — errored, filtered, or never batched — lands in the

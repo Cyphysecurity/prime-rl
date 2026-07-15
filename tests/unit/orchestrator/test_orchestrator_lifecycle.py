@@ -3,6 +3,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from prime_rl.orchestrator.orchestrator import Orchestrator
 
 
@@ -77,5 +79,41 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         assert orchestrator.draining is True
         orchestrator.dispatcher.disable_train_scheduling.assert_called_once_with()
         orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
+
+    asyncio.run(run())
+
+
+def test_main_loop_raises_when_train_group_budget_drains_before_batch():
+    async def run() -> None:
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator.stopped = asyncio.Event()
+        orchestrator.draining = False
+        orchestrator.progress = SimpleNamespace(step=1)
+        orchestrator.config = SimpleNamespace(max_steps=2)
+        orchestrator.dispatcher = SimpleNamespace(
+            is_idle=False,
+            out_q=asyncio.Queue(),
+            train_admission_exhausted_and_drained=True,
+            train_groups_admitted=1,
+            max_train_groups=1,
+        )
+        orchestrator.train_sink = SimpleNamespace(
+            batch_progress=MagicMock(return_value=(6, 8, "rollouts")),
+        )
+
+        async def timeout_once(awaitable, *, timeout):
+            del timeout
+            awaitable.close()
+            orchestrator.stopped.set()
+            raise asyncio.TimeoutError
+
+        with (
+            patch("prime_rl.orchestrator.orchestrator.asyncio.wait_for", new=timeout_once),
+            pytest.raises(
+                RuntimeError,
+                match=r"admitted 1/1 train groups.*batch 6/8 rollouts.*step 1.*max_steps=2",
+            ),
+        ):
+            await orchestrator.main_loop()
 
     asyncio.run(run())
