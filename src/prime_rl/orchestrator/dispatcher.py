@@ -130,6 +130,7 @@ class RolloutDispatcher:
         policy_pool: InferencePool,
         policy: Policy,
         max_inflight_rollouts: int,
+        max_train_groups: int | None,
         tasks_per_minute: float | None,
         max_off_policy_steps: int,
     ) -> None:
@@ -145,6 +146,8 @@ class RolloutDispatcher:
 
         self.max_inflight = max_inflight_rollouts
         self.inflight_permits = 0
+        self.max_train_groups = max_train_groups
+        self.train_groups_admitted = 0
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(tasks_per_minute, time_period=60) if tasks_per_minute else None
         )
@@ -190,6 +193,20 @@ class RolloutDispatcher:
     @property
     def available_permits(self) -> int:
         return self.max_inflight - self.inflight_permits
+
+    @property
+    def train_admission_exhausted(self) -> bool:
+        return self.max_train_groups is not None and self.train_groups_admitted >= self.max_train_groups
+
+    @property
+    def train_admission_exhausted_and_drained(self) -> bool:
+        if not self.train_admission_exhausted:
+            return False
+        return (
+            not any(group.kind == "train" for group in self.groups.values())
+            and self.inflight_train_count == 0
+            and self.out_q.empty()
+        )
 
     @property
     def inflight_by_env(self) -> dict[tuple[RolloutKind, str], int]:
@@ -359,11 +376,16 @@ class RolloutDispatcher:
             if cost <= self.available_permits:
                 return await self.schedule_group_rollout(gid, group)
 
+        if kind == "train" and self.train_admission_exhausted:
+            return False
+
         fresh = self.next_fresh_group(kind, envs)
         if fresh is None:
             return False
         gid = uuid.uuid4()
         self.groups[gid] = fresh
+        if kind == "train":
+            self.train_groups_admitted += 1
         return await self.schedule_group_rollout(gid, fresh)
 
     def next_fresh_group(self, kind: RolloutKind, envs) -> GroupState | None:
