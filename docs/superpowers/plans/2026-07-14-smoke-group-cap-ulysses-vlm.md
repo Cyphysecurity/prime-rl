@@ -533,12 +533,24 @@ If the broad config file still fails only because known optional plugins are mis
 
 - [ ] **Step 3: Replay the persisted real rollout batch through the full 35B VLM trainer**
 
-First prove the failed smoke's two CP data-rank files are still present and parse the trainer config without changing its real-data loader:
+The normal `DataLoader` creates a packer whose constructor clears `output_dir/rollouts`. Preserve the failed run by copying its already-packed CP rank files to a scratch output and using a diagnostic `ReplayDataLoader` that skips only the destructive repacking phase. Run this entire block in one shell:
 
 ```bash
-test -s /home/aarav/prime-rl/outputs/qwen36-35b-smoke/rollouts/step_1/rank_0.bin
-test -s /home/aarav/prime-rl/outputs/qwen36-35b-smoke/rollouts/step_1/rank_1.bin
+set -euo pipefail
+SOURCE_STEP=/home/aarav/prime-rl/outputs/qwen36-35b-smoke/rollouts/step_1
+test -s "$SOURCE_STEP/rank_0.bin"
+test -s "$SOURCE_STEP/rank_1.bin"
+ORIGINAL_HASHES=$(sha256sum "$SOURCE_STEP"/rank_*.bin)
+
+export REPLAY_DIR
+REPLAY_DIR=$(mktemp -d /tmp/qwen36-trainer-replay.XXXXXX)
+trap 'rm -rf "$REPLAY_DIR"' EXIT
+mkdir -p "$REPLAY_DIR/rollouts/step_1"
+cp -a "$SOURCE_STEP"/rank_*.bin "$REPLAY_DIR/rollouts/step_1/"
+
 $UV run --no-sync python - <<'PY'
+import os
+
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.config import cli
 
@@ -549,7 +561,7 @@ config = cli(
         "@",
         p,
         "--output-dir",
-        "/home/aarav/prime-rl/outputs/qwen36-35b-smoke",
+        os.environ["REPLAY_DIR"],
         "--ckpt",
         "None",
         "--wandb",
@@ -560,11 +572,10 @@ assert config.data.fake is None
 assert config.model.cp == 2 and config.model.cp_style == "ulysses"
 print("persisted trainer replay config: ok")
 PY
-```
 
-Run the original four-GPU topology against those persisted micro-batches. The one-off Python wrapper replaces only `setup_weight_broadcast` with a no-op so a trainer-only diagnostic does not block on the absent inference NCCL peers; it does not alter model setup, Ulysses substitution, the real data loader, forward/backward, or optimizer code.
-
-```bash
+# Inference NCCL peers are absent, so the wrapper makes weight-broadcast setup a
+# no-op. ReplayDataLoader keeps the filesystem micro-batch receiver and tensor
+# conversion but avoids BasePacker because the failed run already packed these files.
 CUDA_HOME=/data/aarav/conda_envs/cudatc \
 PATH=/data/aarav/conda_envs/cudatc/bin:/home/aarav/prime-rl/.venv/bin:$PATH \
 NVCC_PREPEND_FLAGS="--ccbin /data/aarav/conda_envs/cudatc/bin/x86_64-conda-linux-gnu-g++" \
@@ -574,9 +585,37 @@ $UV run --no-sync torchrun \
   --standalone --nproc-per-node=4 --no-python \
   /home/aarav/prime-rl/.venv/bin/python -c '
 import importlib
+import os
 
 from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.trainer.rl.data import DataLoader
+from prime_rl.trainer.runs import get_multi_run_manager
+from prime_rl.trainer.world import get_world
+from prime_rl.transport import setup_micro_batch_receiver
 from prime_rl.utils.config import cli
+
+
+class ReplayDataLoader(DataLoader):
+    def __init__(
+        self,
+        output_dir,
+        start_step,
+        dp_world_size,
+        seq_len,
+        pad_to_multiple_of,
+        bin_cost,
+        config,
+    ):
+        self.world = get_world()
+        non_dp_world_size = self.world.world_size // dp_world_size
+        dp_rank = self.world.rank // non_dp_world_size
+        self.multi_run_manager = get_multi_run_manager()
+        self.receiver = setup_micro_batch_receiver(output_dir, dp_rank, start_step, config)
+
+    def wait_for_batch(self):
+        self.receiver.wait()
+        self.multi_run_manager.synchronize_state()
+
 
 config_path = "/home/aarav/prime-rl/outputs/qwen36-35b-smoke/configs/trainer.toml"
 config = cli(
@@ -585,7 +624,7 @@ config = cli(
         "@",
         config_path,
         "--output-dir",
-        "/home/aarav/prime-rl/outputs/qwen36-35b-smoke",
+        os.environ["REPLAY_DIR"],
         "--ckpt",
         "None",
         "--wandb",
@@ -593,12 +632,15 @@ config = cli(
     ],
 )
 train_module = importlib.import_module("prime_rl.trainer.rl.train")
+train_module.DataLoader = ReplayDataLoader
 train_module.setup_weight_broadcast = lambda *_args, **_kwargs: None
 train_module.train(config)
 '
+
+test "$ORIGINAL_HASHES" = "$(sha256sum "$SOURCE_STEP"/rank_*.bin)"
 ```
 
-Expected: the real step-1 batch passes the former vision-attention assertion and the one-step trainer reaches `RL trainer finished!` without writing an optimizer checkpoint or broadcasting weights. The two persisted `rank_*.bin` inputs remain readable afterward.
+Expected: the real step-1 batch passes the former vision-attention assertion and the one-step trainer reaches `RL trainer finished!` without writing an optimizer checkpoint or broadcasting weights. The hash comparison proves the original `rank_*.bin` evidence remains unchanged.
 
 - [ ] **Step 4: Inspect branch state and fast-forward the live checkout**
 
