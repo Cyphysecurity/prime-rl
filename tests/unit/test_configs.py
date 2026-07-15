@@ -286,6 +286,24 @@ def test_trainer_rejects_vlm_cp_with_ring():
         TrainerConfig.model_validate(config)
 
 
+def test_orchestrator_max_train_groups_is_optional_positive_and_roundtrips():
+    default_config = OrchestratorConfig()
+    assert default_config.max_train_groups is None
+    assert "max_train_groups" not in default_config.model_dump(exclude_none=True)
+
+    config = OrchestratorConfig.model_validate({"max_train_groups": 1})
+    assert config.max_train_groups == 1
+
+    dumped = config.model_dump(exclude_none=True)
+    assert dumped["max_train_groups"] == 1
+
+    reloaded = OrchestratorConfig.model_validate(dumped)
+    assert reloaded.max_train_groups == 1
+
+    with pytest.raises(ValidationError, match="max_train_groups"):
+        OrchestratorConfig.model_validate({"max_train_groups": 0})
+
+
 def test_selective_activation_checkpointing_requires_custom_impl():
     with pytest.raises(ValidationError, match="Selective activation checkpointing requires model.impl='custom'"):
         TrainerModelConfig.model_validate({"impl": "hf", "ac": {"mode": "selective"}})
