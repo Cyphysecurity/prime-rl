@@ -245,9 +245,9 @@ git commit -m "feat: configure bounded train group admission"
 
 - [ ] **Step 1: Write a dispatcher harness and complete-group test**
 
-Build a bare dispatcher with `RolloutDispatcher.__new__` so the unit test does not initialize real environments or clients. Set `max_inflight=8`, `inflight_permits=0`, `max_train_groups=1`, `train_groups_admitted=0`, empty `groups` / `inflight` / `out_q`, and an env lookup whose `requires_group_scoring=False`.
+Build a bare dispatcher with `RolloutDispatcher.__new__` so the unit test does not initialize real environments or clients. Set `max_inflight=8`, `inflight_permits=0`, `max_train_groups=1`, `train_groups_admitted=0`, `train_scheduling_disabled=False`, empty `groups` / `inflight` / `out_q`, and an env lookup whose `requires_group_scoring=False`.
 
-Mock `next_fresh_group` to return one eight-member `GroupState`, and replace `schedule_group_rollout` with an async function that decrements `rollouts_to_schedule`.
+Mock `next_fresh_group` to return one eight-member `GroupState`, and replace `schedule_group_rollout` with an async function that decrements `rollouts_to_schedule` and explicitly returns `True`.
 
 ```python
 def test_train_group_cap_allows_every_member_but_no_second_group():
@@ -531,38 +531,74 @@ $UV run --no-sync pytest tests/unit/test_configs.py -q
 
 If the broad config file still fails only because known optional plugins are missing, capture the failing node names and compare them with the recorded baseline; do not mask a failure in the new test.
 
-- [ ] **Step 3: Exercise the full 35B VLM first forward without inference**
+- [ ] **Step 3: Replay the persisted real rollout batch through the full 35B VLM trainer**
 
-Validate the trainer config override first:
+First prove the failed smoke's two CP data-rank files are still present and parse the trainer config without changing its real-data loader:
 
 ```bash
+test -s /home/aarav/prime-rl/outputs/qwen36-35b-smoke/rollouts/step_1/rank_0.bin
+test -s /home/aarav/prime-rl/outputs/qwen36-35b-smoke/rollouts/step_1/rank_1.bin
 $UV run --no-sync python - <<'PY'
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.config import cli
+
 p = "/home/aarav/prime-rl/outputs/qwen36-35b-smoke/configs/trainer.toml"
 config = cli(
     TrainerConfig,
-    args=["@", p, "--data.fake.batch-size", "2", "--ckpt", "None", "--wandb", "None"],
+    args=[
+        "@",
+        p,
+        "--output-dir",
+        "/home/aarav/prime-rl/outputs/qwen36-35b-smoke",
+        "--ckpt",
+        "None",
+        "--wandb",
+        "None",
+    ],
 )
-assert config.data.fake is not None
+assert config.data.fake is None
 assert config.model.cp == 2 and config.model.cp_style == "ulysses"
-print("trainer first-forward config: ok")
+print("persisted trainer replay config: ok")
 PY
 ```
 
-Then run the same four-GPU trainer/model topology with fake text-only data, which skips NCCL weight broadcast but still executes the composite model's dummy vision forward:
+Run the original four-GPU topology against those persisted micro-batches. The one-off Python wrapper replaces only `setup_weight_broadcast` with a no-op so a trainer-only diagnostic does not block on the absent inference NCCL peers; it does not alter model setup, Ulysses substitution, the real data loader, forward/backward, or optimizer code.
 
 ```bash
+CUDA_HOME=/data/aarav/conda_envs/cudatc \
+PATH=/data/aarav/conda_envs/cudatc/bin:/home/aarav/prime-rl/.venv/bin:$PATH \
+NVCC_PREPEND_FLAGS="--ccbin /data/aarav/conda_envs/cudatc/bin/x86_64-conda-linux-gnu-g++" \
 CUDA_VISIBLE_DEVICES=4,5,6,7 \
 HF_HOME=/data/aarav/hf HF_HUB_OFFLINE=1 WANDB_MODE=disabled \
 $UV run --no-sync torchrun \
-  --standalone --nproc-per-node=4 \
-  -m prime_rl.trainer.rl.train \
-  @ /home/aarav/prime-rl/outputs/qwen36-35b-smoke/configs/trainer.toml \
-  --data.fake.batch-size 2 --ckpt None --wandb None
+  --standalone --nproc-per-node=4 --no-python \
+  /home/aarav/prime-rl/.venv/bin/python -c '
+import importlib
+
+from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.utils.config import cli
+
+config_path = "/home/aarav/prime-rl/outputs/qwen36-35b-smoke/configs/trainer.toml"
+config = cli(
+    TrainerConfig,
+    args=[
+        "@",
+        config_path,
+        "--output-dir",
+        "/home/aarav/prime-rl/outputs/qwen36-35b-smoke",
+        "--ckpt",
+        "None",
+        "--wandb",
+        "None",
+    ],
+)
+train_module = importlib.import_module("prime_rl.trainer.rl.train")
+train_module.setup_weight_broadcast = lambda *_args, **_kwargs: None
+train_module.train(config)
+'
 ```
 
-Expected: the trainer passes the first forward without `ulysses CP only supports causal attention`. Let the single fake-data step finish if practical; otherwise terminate only after logs prove execution advanced past the prior vision-attention failure. The persisted real rollout batch remains untouched for the next full smoke.
+Expected: the real step-1 batch passes the former vision-attention assertion and the one-step trainer reaches `RL trainer finished!` without writing an optimizer checkpoint or broadcasting weights. The two persisted `rank_*.bin` inputs remain readable afterward.
 
 - [ ] **Step 4: Inspect branch state and fast-forward the live checkout**
 
