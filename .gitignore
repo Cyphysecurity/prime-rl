@@ -1,6 +1,7 @@
 .vscode/*
 .claude/scheduled_tasks.lock
 .claude/worktrees/
+.worktrees/
 *.ipynb
 *.jsonl
 configs/endpoints.py
