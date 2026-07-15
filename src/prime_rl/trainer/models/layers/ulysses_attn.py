@@ -243,6 +243,7 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
     from flash_attn import flash_attn_varlen_func
 
     cp_size = dist.get_world_size(group=process_group)
+    original_hf_flash_attention_forward = transformers.modeling_flash_attention_utils._flash_attention_forward
 
     def _ulysses_flash_attention_forward(
         query_states: torch.Tensor,
@@ -260,6 +261,24 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
         deterministic=None,
         **kwargs,
     ):
+        if not is_causal:
+            return original_hf_flash_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                query_length=query_length,
+                is_causal=is_causal,
+                dropout=dropout,
+                position_ids=position_ids,
+                softmax_scale=softmax_scale,
+                sliding_window=sliding_window,
+                use_top_left_mask=use_top_left_mask,
+                softcap=softcap,
+                deterministic=deterministic,
+                **kwargs,
+            )
+
         assert is_causal, "ulysses CP only supports causal attention"
         assert softcap is None, "ulysses CP path does not support softcap"
         assert query_states.size(0) == 1, "varlen data should be processed with batch=1"
@@ -300,6 +319,7 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
         ALL_ATTENTION_FUNCTIONS = None
 
     if ALL_ATTENTION_FUNCTIONS is not None:
+        original_hf_flash_attention_forward_v2 = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
 
         def _ulysses_flash_attention_forward_v2(
             module,
@@ -313,6 +333,22 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
             softcap=None,
             **kw,
         ):
+            explicit_is_causal = kw.get("is_causal")
+            is_causal = module.is_causal if explicit_is_causal is None else explicit_is_causal
+            if not is_causal:
+                return original_hf_flash_attention_forward_v2(
+                    module,
+                    query,
+                    key,
+                    value,
+                    attention_mask,
+                    dropout=dropout,
+                    scaling=scaling,
+                    sliding_window=sliding_window,
+                    softcap=softcap,
+                    **kw,
+                )
+
             # Match HF v2 entrypoint: query/key/value arrive as [B, H, S, D].
             seq_len = query.shape[2]
             query = query.transpose(1, 2)
@@ -326,7 +362,7 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
                 value,
                 attention_mask,
                 query_length=seq_len,
-                is_causal=module.is_causal,
+                is_causal=is_causal,
                 dropout=dropout,
                 softmax_scale=scaling,
                 sliding_window=sliding_window,
