@@ -119,7 +119,11 @@ When the limit is unset, no new exhaustion branch is reachable.
 
 ## Smoke Configuration
 
-`rl_qwen36_35b_smoke.toml` will set:
+The smoke-only config is owned by the sibling `nova_malicious_su` repository
+and will be edited at
+`/home/aarav/nova_malicious_su/src/nova_malicious_su/rl/configs/rl_qwen36_35b_smoke.toml`.
+Because that is a separate Git repository, its config change will be committed
+independently from the Prime-RL implementation branch. The config will set:
 
 ```toml
 [orchestrator]
@@ -132,6 +136,9 @@ max_inflight_rollouts = 8
 `max_inflight_rollouts` is made explicit to distinguish concurrency from the
 new lifetime group budget. The main-run configuration remains uncapped and
 continues replenishing rollout capacity.
+The smoke config's existing comments that predict more than eight session
+directories from speculative run-ahead will be revised to describe the new
+single-group behavior.
 
 ## Error Handling
 
@@ -148,16 +155,18 @@ continues replenishing rollout capacity.
 
 1. Add a focused Ulysses test that installs the substitution around sentinel
    original handlers and proves non-causal v2 attention delegates unchanged.
-2. Prove causal v2 attention still selects the Ulysses path.
-3. Add config tests for the default `None`, a positive value, serialization,
+2. Prove the legacy FlashAttention entrypoint also delegates non-causal
+   attention to its captured original handler.
+3. Prove causal v2 attention still selects the Ulysses path.
+4. Add config tests for the default `None`, a positive value, serialization,
    and rejection of zero.
-4. Add dispatcher tests proving one admitted group can schedule all of its
+5. Add dispatcher tests proving one admitted group can schedule all of its
    members and no second fresh train group opens.
-5. Add an orchestrator lifecycle test proving a drained admission budget with
+6. Add an orchestrator lifecycle test proving a drained admission budget with
    an incomplete batch raises the explicit error.
-6. Run the existing orchestrator lifecycle and focused config tests.
-7. Run the smoke config through Prime-RL's dry-run parser.
-8. After implementation, reuse the persisted step-1 rollout batch for a
+7. Run the existing orchestrator lifecycle and focused config tests.
+8. Run the smoke config through Prime-RL's dry-run parser.
+9. After implementation, reuse the persisted step-1 rollout batch for a
    trainer-first-forward check before launching another expensive rollout
    smoke.
 
