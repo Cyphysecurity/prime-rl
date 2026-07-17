@@ -339,8 +339,9 @@ class Orchestrator:
 
         self.lora_name = config.model.lora.name if config.model.lora else None
 
+        train_source_state: dict[str, object] | None = None
         if self.resume_step is not None and self.ckpt_manager is not None:
-            self.ckpt_manager.load(self.progress, step=self.resume_step)
+            train_source_state = self.ckpt_manager.load(self.progress, step=self.resume_step)
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
@@ -381,6 +382,17 @@ class Orchestrator:
             self.policy.version = sync_version
 
         self.train_source = TrainSource(self.train_envs, seed=42)
+        if self.resume_step is not None:
+            if train_source_state is None:
+                raise RuntimeError(
+                    "The orchestrator checkpoint predates persisted TrainSource state; refusing to resume because "
+                    "the seeded task schedule would restart and repeat tasks. Start a fresh run or use a checkpoint "
+                    "written by this Prime-RL version."
+                )
+            self.train_source.load_state_dict(train_source_state)
+            get_logger().info(
+                f"Restored train task schedule after {self.train_source.num_examples_yielded} admitted group(s)"
+            )
         self.eval_source: EvalSource | None = (
             EvalSource(
                 self.eval_envs,
@@ -497,7 +509,11 @@ class Orchestrator:
             if self.ckpt_manager is not None and self.progress.step > 1:
                 self.progress.step -= 1
                 get_logger().info("Writing final checkpoint")
-                self.ckpt_manager.save(self.progress, step=self.progress.step)
+                self.ckpt_manager.save(
+                    self.progress,
+                    step=self.progress.step,
+                    train_source_state=self.train_source.state_dict(),
+                )
             await self.stop()
             if clean_exit:
                 get_logger().success("Orchestrator finished.")
@@ -742,8 +758,7 @@ class Orchestrator:
         self.dispatcher.disable_train_scheduling()
         n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
         get_logger().info(
-            f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); "
-            f"any in-flight evals will complete)"
+            f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); any in-flight evals will complete)"
         )
 
     def maybe_trigger_eval(self, step: int) -> None:
@@ -927,7 +942,16 @@ class Orchestrator:
             return 0.0
         get_logger().info(f"Saving checkpoint at step {step}")
         t = time.perf_counter()
-        await asyncio.to_thread(self.ckpt_manager.save, self.progress, step)
+        # Snapshot on the event-loop thread. The dispatcher can continue after
+        # the next await, so handing the save thread live mutable source state
+        # would race with task admission and reshuffling.
+        train_source_state = self.train_source.state_dict()
+        await asyncio.to_thread(
+            self.ckpt_manager.save,
+            self.progress,
+            step,
+            train_source_state=train_source_state,
+        )
         return time.perf_counter() - t
 
     def update_dispatch_gate(self) -> None:
