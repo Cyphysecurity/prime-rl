@@ -412,11 +412,7 @@ class EvalRollouts:
     @property
     def effective(self) -> EvalRollouts:
         return EvalRollouts(
-            [
-                r
-                for r in self.rollouts
-                if not r.has_error and r.trainable and not is_censored_rollout(r)
-            ],
+            [r for r in self.rollouts if not r.has_error and r.trainable and not is_censored_rollout(r)],
             group_size=self.group_size,
         )
 

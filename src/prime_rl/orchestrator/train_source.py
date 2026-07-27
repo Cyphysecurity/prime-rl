@@ -144,8 +144,7 @@ class TrainSource:
         shuffle_tasks = state.get("shuffle_tasks")
         if shuffle_tasks != self.shuffle_tasks:
             raise ValueError(
-                "TrainSource task-shuffle policy changed: "
-                f"checkpoint={shuffle_tasks!r}, current={self.shuffle_tasks!r}"
+                f"TrainSource task-shuffle policy changed: checkpoint={shuffle_tasks!r}, current={self.shuffle_tasks!r}"
             )
 
         orders = state.get("orders")
@@ -173,9 +172,7 @@ class TrainSource:
                     raise ValueError(f"Invalid finite task order for TrainSource environment {env_name!r}")
                 rows_by_task_idx = {int(row["task_idx"]): row for row in current_rows}
                 if len(rows_by_task_idx) != len(current_rows):
-                    raise ValueError(
-                        f"TrainSource environment {env_name!r} has duplicate task indices"
-                    )
+                    raise ValueError(f"TrainSource environment {env_name!r} has duplicate task indices")
                 if sorted(saved_order) != sorted(rows_by_task_idx):
                     raise ValueError(
                         f"TrainSource task pool changed for environment {env_name!r}: "
@@ -185,9 +182,7 @@ class TrainSource:
                     raise ValueError(
                         f"Invalid TrainSource cursor for {env_name!r}: {cursor} > {len(saved_order)} tasks"
                     )
-                restored_examples[env_name] = [
-                    rows_by_task_idx[task_idx] for task_idx in saved_order
-                ]
+                restored_examples[env_name] = [rows_by_task_idx[task_idx] for task_idx in saved_order]
             restored_cursors[env_name] = cursor
 
         num_examples_yielded = state.get("num_examples_yielded")

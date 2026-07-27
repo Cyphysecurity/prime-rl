@@ -73,11 +73,7 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         orchestrator.log_train_batch = MagicMock()
         orchestrator.maybe_trigger_eval = MagicMock()
         orchestrator.train_envs = SimpleNamespace(
-            get=MagicMock(
-                return_value=SimpleNamespace(
-                    sampler=SimpleNamespace(samples_from_live_policy=False)
-                )
-            )
+            get=MagicMock(return_value=SimpleNamespace(sampler=SimpleNamespace(samples_from_live_policy=False)))
         )
 
         rollout = SimpleNamespace(

@@ -811,9 +811,7 @@ class Orchestrator:
         if not self.policy_synchronized_eval:
             return False
         max_steps = self.config.max_steps
-        return max_steps is not None and (
-            self.policy.version < max_steps or bool(self.policy_eval_pending)
-        )
+        return max_steps is not None and (self.policy.version < max_steps or bool(self.policy_eval_pending))
 
     def maybe_trigger_eval(self, step: int, *, force: bool = False) -> None:
         """Fire eligible eval epochs and flip to ``PREFER_EVAL`` if anything
@@ -1068,10 +1066,7 @@ class Orchestrator:
         hold synchronized updates until the prior eval finishes, then wake any
         ship waiting for the newly published policy version."""
         if self.policy_synchronized_eval and self.policy_eval_pending:
-            get_logger().info(
-                f"Holding policy v{step} update until evals "
-                f"{sorted(self.policy_eval_pending)} complete"
-            )
+            get_logger().info(f"Holding policy v{step} update until evals {sorted(self.policy_eval_pending)} complete")
             await self.policy_eval_completed.wait()
         if self.model_express is not None:
             await asyncio.to_thread(self.model_express.set_status, p2p_pb2.SOURCE_STATUS_READY)

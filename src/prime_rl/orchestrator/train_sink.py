@@ -74,12 +74,8 @@ class TrainSink:
         # excluding a censored rollout only after ``finalize_group`` would
         # leave its placeholder reward in the GRPO baseline. Other pre-batch
         # filters still run after advantages exist.
-        self.pre_group_filters = [
-            filt for filt in pre_filters if getattr(filt, "before_group_scoring", False)
-        ]
-        self.pre_filters = [
-            filt for filt in pre_filters if not getattr(filt, "before_group_scoring", False)
-        ]
+        self.pre_group_filters = [filt for filt in pre_filters if getattr(filt, "before_group_scoring", False)]
+        self.pre_filters = [filt for filt in pre_filters if not getattr(filt, "before_group_scoring", False)]
         self.post_filters = post_filters
 
         # Errored/filtered/untrainable observations waiting to accompany the
@@ -166,8 +162,10 @@ class TrainSink:
         so every node already carries its tokens. Errored rollouts are dropped at the group
         level, pre-score censoring is repeated there to annotate the trace, and
         untrainable auxiliary traces never become training data."""
-        if rollout.has_error or not rollout.trainable or any(
-            filt.enforce and filt.check(rollout).detected for filt in self.pre_group_filters
+        if (
+            rollout.has_error
+            or not rollout.trainable
+            or any(filt.enforce and filt.check(rollout).detected for filt in self.pre_group_filters)
         ):
             return
         samples = await asyncio.to_thread(

@@ -406,10 +406,7 @@ class CensoredRolloutFilterConfig(BaseConfig):
 
 
 FilterConfig: TypeAlias = Annotated[
-    GibberishFilterConfig
-    | RepetitionFilterConfig
-    | ZeroAdvantageFilterConfig
-    | CensoredRolloutFilterConfig,
+    GibberishFilterConfig | RepetitionFilterConfig | ZeroAdvantageFilterConfig | CensoredRolloutFilterConfig,
     Field(discriminator="type"),
 ]
 
@@ -772,11 +769,7 @@ class OrchestratorConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_policy_synchronized_eval(self):
-        if (
-            self.eval is not None
-            and self.eval.trigger_on_policy_update
-            and self.weight_broadcast.type != "filesystem"
-        ):
+        if self.eval is not None and self.eval.trigger_on_policy_update and self.weight_broadcast.type != "filesystem":
             raise ValueError(
                 "orchestrator.eval.trigger_on_policy_update requires "
                 "orchestrator.weight_broadcast.type='filesystem' so the final policy is published for evaluation"

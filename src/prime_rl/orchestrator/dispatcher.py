@@ -199,10 +199,7 @@ class RolloutDispatcher:
 
     @property
     def train_admission_exhausted(self) -> bool:
-        lifetime_exhausted = (
-            self.max_train_groups is not None
-            and self.train_groups_admitted >= self.max_train_groups
-        )
+        lifetime_exhausted = self.max_train_groups is not None and self.train_groups_admitted >= self.max_train_groups
         batch_exhausted = (
             self.max_train_groups_per_batch is not None
             and self.train_groups_admitted_this_batch >= self.max_train_groups_per_batch

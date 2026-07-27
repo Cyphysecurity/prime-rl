@@ -17,10 +17,7 @@ def _env(
     shuffle_tasks: bool = True,
 ):
     tasks = (
-        (
-            vf.Task(vf.TaskData(idx=idx, prompt=f"task {idx}"))
-            for idx in itertools.count()
-        )
+        (vf.Task(vf.TaskData(idx=idx, prompt=f"task {idx}")) for idx in itertools.count())
         if num_tasks is None
         else None
     )
@@ -38,10 +35,7 @@ def _env(
 
 
 def _v1_env(name: str, task_indices: list[int]):
-    tasks = [
-        vf.Task(vf.TaskData(idx=idx, prompt=f"task {idx}"))
-        for idx in task_indices
-    ]
+    tasks = [vf.Task(vf.TaskData(idx=idx, prompt=f"task {idx}")) for idx in task_indices]
     return SimpleNamespace(
         name=name,
         num_tasks=len(tasks),
@@ -110,9 +104,7 @@ def test_v1_task_objects_survive_schedule_restore():
     source = TrainSource([_v1_env("client-side", [10, 20, 30])], seed=42)
     _take(source, 1)
     state = source.state_dict()
-    expected_indices = [
-        example["task_idx"] for example in _take(source, 2)
-    ]
+    expected_indices = [example["task_idx"] for example in _take(source, 2)]
 
     restored = TrainSource(
         [_v1_env("client-side", [10, 20, 30])],
