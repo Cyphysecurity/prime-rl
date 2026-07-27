@@ -33,9 +33,23 @@ class _GroupRelativeAlgorithm:
                 offset = end
 
 
-def _rollout(*, reward: float, group_id: uuid.UUID, task_idx: int) -> Rollout:
+def _rollout(
+    *,
+    reward: float,
+    group_id: uuid.UUID,
+    task_idx: int,
+    trainable: bool = True,
+) -> Rollout:
+    agent = None
+    if not trainable:
+        agent = vf.AgentInfo(
+            config=vf.AgentConfig(),
+            name="auxiliary",
+            trainable=False,
+        )
     rollout = Rollout[vf.TaskData](
         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=task_idx, prompt="")),
+        agent=agent,
         nodes=[
             vf.MessageNode(
                 message=vf.AssistantMessage(content="x"),
@@ -183,3 +197,40 @@ def test_clean_overflow_is_observed_only_with_the_batch_that_ships_it() -> None:
 
     observed = [*first_batch.rollouts.effective, *second_batch.rollouts.effective]
     assert observed == [*groups[0], *groups[1], *groups[2]]
+
+
+def test_auxiliary_episode_trace_is_observed_but_not_scored_or_shipped() -> None:
+    env = SimpleNamespace(
+        config=SimpleNamespace(group_size=1),
+        algorithm=_GroupRelativeAlgorithm(),
+        sampling_args={"temperature": 1.0},
+        requires_group_scoring=False,
+    )
+    sink = TrainSink(
+        config=None,
+        tokenizer=None,
+        train_envs=_TrainEnvs(env),
+        mm_token_type_ids_mapping=None,
+        batch_size=1,
+        token_batch_size=None,
+        pre_filters=[],
+        post_filters=[],
+    )
+
+    group_id = uuid.uuid4()
+    policy = _rollout(reward=1.0, group_id=group_id, task_idx=0)
+    auxiliary = _rollout(
+        reward=0.0,
+        group_id=group_id,
+        task_idx=0,
+        trainable=False,
+    )
+
+    batch = asyncio.run(sink.add([policy, auxiliary]))
+
+    assert batch is not None
+    assert list(batch.rollouts) == [auxiliary, policy]
+    assert list(batch.rollouts.effective) == [policy]
+    assert len(batch.samples) == 1
+    assert auxiliary.samples == []
+    assert auxiliary.advantages is None
