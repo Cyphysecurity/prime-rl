@@ -1,9 +1,9 @@
 """EvalSource: trigger-driven, finite-per-epoch pull of eval examples.
 
-The orchestrator pokes ``trigger(step)`` after each ship + once at
-startup; the dispatcher pulls via ``next_example(available_permits)``
-until ``bool(source) == False``. Constructed only when eval is
-configured."""
+The orchestrator pokes ``trigger(step)`` either after each ship or after
+policy updates, plus once at startup; the dispatcher pulls via
+``next_example(available_permits)`` until ``bool(source) == False``.
+Constructed only when eval is configured."""
 
 from __future__ import annotations
 
@@ -35,6 +35,10 @@ class EvalSource:
                 row = dict(ex)
                 row["env_name"] = env.name
                 rows.append(row)
+            if not rows:
+                raise ValueError(
+                    f"Eval environment {env.name!r} has no examples; an empty eval epoch can never complete"
+                )
             self.examples_by_env[env.name] = rows
             self.intervals[env.name] = env.config.interval
 
@@ -44,15 +48,16 @@ class EvalSource:
         # trigger fires every env (subject to ``skip_first_step``)
         self.first_trigger = not is_resumed
 
-    def trigger(self, step: int) -> list[str]:
+    def trigger(self, step: int, *, force: bool = False) -> list[str]:
         """Fire eligible envs for ``step`` and return their names. On resume
-        ``first_trigger`` is False, so the startup/base eval doesn't re-run."""
+        ``first_trigger`` is False, so the startup/base eval doesn't re-run.
+        ``force`` bypasses interval selection, including on resumed runs."""
         is_first, self.first_trigger = self.first_trigger, False
         if is_first and self.eval_config.skip_first_step:
             return []
         fired: list[str] = []
         for name, interval in self.intervals.items():
-            if is_first or step % interval == 0:
+            if is_first or force or step % interval == 0:
                 fired.append(name)
         # Round-robin across fired envs (A₁, B₁, A₂, B₂, …) so the
         # dispatcher rotates at example granularity. ``try_schedule``'s

@@ -304,6 +304,21 @@ def test_orchestrator_max_train_groups_is_optional_positive_and_roundtrips():
         OrchestratorConfig.model_validate({"max_train_groups": 0})
 
 
+def test_policy_update_eval_requires_filesystem_weight_broadcast():
+    config = {
+        "renderer": {"name": "default"},
+        "eval": {
+            "trigger_on_policy_update": True,
+            "env": [{"id": "dummy-eval"}],
+        },
+    }
+    parsed = OrchestratorConfig.model_validate(config)
+    assert parsed.eval is not None and parsed.eval.trigger_on_policy_update is True
+
+    with pytest.raises(ValidationError, match="trigger_on_policy_update requires"):
+        OrchestratorConfig.model_validate(config | {"weight_broadcast": {"type": "nccl"}})
+
+
 def test_selective_activation_checkpointing_requires_custom_impl():
     with pytest.raises(ValidationError, match="Selective activation checkpointing requires model.impl='custom'"):
         TrainerModelConfig.model_validate({"impl": "hf", "ac": {"mode": "selective"}})

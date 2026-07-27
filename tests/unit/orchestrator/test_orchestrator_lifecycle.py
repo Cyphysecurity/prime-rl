@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from prime_rl.orchestrator.orchestrator import Orchestrator
+from prime_rl.orchestrator.watcher import WeightWatcher
+from prime_rl.utils.pathing import get_broadcast_dir
 
 
 def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_path):
@@ -81,6 +83,108 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
 
     asyncio.run(run())
+
+
+def test_policy_update_waits_for_active_synchronized_eval():
+    async def run() -> None:
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator.config = SimpleNamespace(
+            eval=SimpleNamespace(trigger_on_policy_update=True),
+            max_steps=20,
+        )
+        orchestrator.policy = SimpleNamespace(version=5)
+        orchestrator.policy_eval_pending = {("canary", 5)}
+        orchestrator.policy_eval_completed = asyncio.Event()
+        orchestrator.model_express = None
+        orchestrator.version_advanced = asyncio.Event()
+
+        pending_update = asyncio.create_task(orchestrator.on_version_pending(6))
+        await asyncio.sleep(0)
+        assert not pending_update.done()
+
+        orchestrator.mark_policy_eval_complete("canary", 5)
+        await asyncio.wait_for(pending_update, timeout=1)
+        assert orchestrator.policy_eval_completed.is_set()
+        assert orchestrator.version_advanced.is_set()
+
+    asyncio.run(run())
+
+
+def test_final_live_policy_forces_eval_and_keeps_drain_open():
+    async def run() -> None:
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator.config = SimpleNamespace(
+            eval=SimpleNamespace(trigger_on_policy_update=True),
+            max_steps=1,
+        )
+        orchestrator.policy = SimpleNamespace(version=0)
+        orchestrator.policy_eval_pending = set()
+        orchestrator.policy_eval_completed = asyncio.Event()
+        orchestrator.policy_eval_completed.set()
+        orchestrator.model_express = None
+        orchestrator.update_dispatch_gate = MagicMock()
+
+        def trigger_final(step, *, force=False):
+            assert (step, force) == (1, True)
+            orchestrator.policy_eval_pending = {("canary", step)}
+            orchestrator.policy_eval_completed.clear()
+
+        orchestrator.maybe_trigger_eval = MagicMock(side_effect=trigger_final)
+
+        assert orchestrator.waiting_for_final_policy_eval is True
+        orchestrator.policy.version = 1
+        await orchestrator.on_new_version(1)
+
+        orchestrator.update_dispatch_gate.assert_called_once_with()
+        orchestrator.maybe_trigger_eval.assert_called_once_with(1, force=True)
+        assert orchestrator.waiting_for_final_policy_eval is True
+        orchestrator.mark_policy_eval_complete("canary", 1)
+        assert orchestrator.waiting_for_final_policy_eval is False
+
+    asyncio.run(run())
+
+
+def test_synchronized_eval_rejects_policy_version_mismatch():
+    async def run() -> None:
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator.config = SimpleNamespace(
+            eval=SimpleNamespace(trigger_on_policy_update=True),
+        )
+        batch = SimpleNamespace(
+            env_name="canary",
+            step=5,
+            rollouts=[SimpleNamespace(policy_version=4)],
+        )
+
+        with pytest.raises(RuntimeError, match=r"expected only policy v5, got \[4\]"):
+            await orchestrator.finalize_eval_batch(batch)
+
+    asyncio.run(run())
+
+
+def test_synchronized_watcher_does_not_skip_stable_policy_versions(tmp_path):
+    config = SimpleNamespace(
+        output_dir=tmp_path,
+        eval=SimpleNamespace(trigger_on_policy_update=True),
+    )
+    policy = SimpleNamespace(version=4)
+    watcher = WeightWatcher(
+        config,
+        policy=policy,
+        inference=SimpleNamespace(),
+        observers=[],
+        lora_name=None,
+        ckpt_step=4,
+    )
+    for step in (5, 6):
+        step_dir = get_broadcast_dir(tmp_path) / f"step_{step}"
+        step_dir.mkdir(parents=True)
+        (step_dir / "STABLE").touch()
+
+    assert watcher.compute_next_ckpt_step() == 5
+    watcher.ckpt_step = 5
+    policy.version = 5
+    assert watcher.compute_next_ckpt_step() == 6
 
 
 def test_main_loop_raises_when_train_group_budget_drains_before_batch():

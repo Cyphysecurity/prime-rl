@@ -56,6 +56,8 @@ CLI: `--orchestrator.train.env.0.env.taskset.id reverse-text-v1`.
 
 **Algorithms** — `[orchestrator.algo] type = "grpo" | "max_rl" | "rae" | "opd" | "opsd" | "sft" | "echo"` — the type names the algorithm (credit assignment + loss routing, fused), and each type's class defaults are its vetted setting; any other key you set is your own assembly (e.g. `[orchestrator.algo.roles.user] alpha = 0.1` for echo — setting any echo role replaces the whole role table). There is no preset layer, and no config hook that points at user code — a new algorithm is a named class in the repo (subclass `Algorithm`, register it). Per-env override: `[orchestrator.train.env.algo] type = "opd"` (the env assembles its own algorithm). prime-rl only hosts the trainable policy; frozen models are inline external endpoints on the algorithm, named where the model is used — `[orchestrator.algo.teacher]` for opd (the frozen model scored against), `[orchestrator.algo.sampling.source]` for sft (the model it samples from), each with `name` + `base_url`. There is no shared `teacher` slot. opsd declares no model — it self-distills against the live policy. See `docs/algorithms.md`.
 
+**Policy-synchronized eval** — set `orchestrator.eval.trigger_on_policy_update = true` when eval checkpoints must correspond to fully applied policy versions rather than trainer-batch admission. The startup cohort is stored at policy v0; intervals are policy-version intervals; the final policy is forced for finite runs; and the next update waits for the active eval to finish. This mode requires filesystem weight broadcast.
+
 **`BaseModel | None` fields** — bare flag enables defaults; nested override enables and sets:
 
 ```bash

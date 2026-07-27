@@ -290,6 +290,13 @@ class EvalConfig(BaseConfig):
     """If True, skip the startup eval that otherwise runs before any
     train rollouts."""
 
+    trigger_on_policy_update: bool = False
+    """Trigger eval intervals from live policy versions after their weights
+    have been applied, rather than from trainer-batch admission. The
+    orchestrator also holds the next weight update until the active eval
+    finishes and, for finite runs, evaluates the final policy even when it is
+    off interval. This mode requires filesystem weight broadcast."""
+
     @model_validator(mode="after")
     def resolve_env_defaults(self):
         """Resolve per-env overrides: inherit group-level sampling, num_examples,
@@ -740,6 +747,19 @@ class OrchestratorConfig(BaseConfig):
             if self.prime_monitor:
                 self.prime_monitor.log_extras = None
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_policy_synchronized_eval(self):
+        if (
+            self.eval is not None
+            and self.eval.trigger_on_policy_update
+            and self.weight_broadcast.type != "filesystem"
+        ):
+            raise ValueError(
+                "orchestrator.eval.trigger_on_policy_update requires "
+                "orchestrator.weight_broadcast.type='filesystem' so the final policy is published for evaluation"
+            )
         return self
 
     @model_validator(mode="after")
