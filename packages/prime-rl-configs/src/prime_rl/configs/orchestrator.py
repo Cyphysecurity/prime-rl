@@ -214,6 +214,11 @@ class TrainEnvConfig(EnvConfig):
     """Rollouts generated per example for GRPO group-relative advantages.
     Inherits from ``orchestrator.group_size`` when unset."""
 
+    shuffle_tasks: bool = True
+    """Shuffle a finite taskset at startup and between epochs. Disable only
+    when the environment deliberately exposes a deterministic curriculum order;
+    that order is checkpointed and restored exactly like a shuffled schedule."""
+
     algo: AlgoConfig | None = None
     """Training algorithm for this env. Inherits from the top-level
     ``orchestrator.algo`` when unset; set ``type`` (and its params) to give

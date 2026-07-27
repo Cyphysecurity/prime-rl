@@ -16,7 +16,7 @@ import verifiers.v1 as vf
 
 from prime_rl.orchestrator.envs import TrainEnvs
 
-TRAIN_SOURCE_STATE_VERSION = 1
+TRAIN_SOURCE_STATE_VERSION = 2
 
 
 class TrainSource:
@@ -40,20 +40,24 @@ class TrainSource:
         # Group-scoring envs reserve ``group_size`` permits up front;
         # per-rollout envs need 1
         self.env_costs: dict[str, int] = {}
+        self.shuffle_tasks: dict[str, bool] = {}
         for env in self.envs:
             if env.tasks is None:  # legacy: sample over the index range from info()
                 rows: list[dict] = [{"task_idx": i, "env_name": env.name} for i in range(env.num_tasks)]
-                self.rng.shuffle(rows)
+                if env.config.shuffle_tasks:
+                    self.rng.shuffle(rows)
                 self.examples[env.name] = rows
             elif env.num_tasks is None:  # infinite: pull the generator per example
                 self.examples[env.name] = None
                 self.iters[env.name] = env.tasks
             else:
                 rows = [{"task_idx": task.data.idx, "task": task, "env_name": env.name} for task in env.tasks]
-                self.rng.shuffle(rows)
+                if env.config.shuffle_tasks:
+                    self.rng.shuffle(rows)
                 self.examples[env.name] = rows
             self.cursors[env.name] = 0
             self.env_costs[env.name] = env.config.group_size if env.requires_group_scoring else 1
+            self.shuffle_tasks[env.name] = bool(env.config.shuffle_tasks)
 
         self.env_names = [e.name for e in self.envs]
         self.weights: list[float] = [float(e.config.ratio) for e in self.envs]
@@ -71,7 +75,8 @@ class TrainSource:
             self.num_examples_yielded += 1
             return {"task_idx": task.data.idx, "task": task, "env_name": env_name}
         if cursor >= len(rows):
-            self.rng.shuffle(rows)
+            if self.shuffle_tasks[env_name]:
+                self.rng.shuffle(rows)
             cursor = 0
         example = rows[cursor]
         self.cursors[env_name] = cursor + 1
@@ -96,6 +101,7 @@ class TrainSource:
             "env_names": list(self.env_names),
             "weights": list(self.weights),
             "env_costs": dict(self.env_costs),
+            "shuffle_tasks": dict(self.shuffle_tasks),
             "orders": orders,
             "cursors": dict(self.cursors),
             "rng_state": self.rng.getstate(),
@@ -133,6 +139,13 @@ class TrainSource:
         if env_costs != self.env_costs:
             raise ValueError(
                 f"TrainSource environment permit costs changed: checkpoint={env_costs!r}, current={self.env_costs!r}"
+            )
+
+        shuffle_tasks = state.get("shuffle_tasks")
+        if shuffle_tasks != self.shuffle_tasks:
+            raise ValueError(
+                "TrainSource task-shuffle policy changed: "
+                f"checkpoint={shuffle_tasks!r}, current={self.shuffle_tasks!r}"
             )
 
         orders = state.get("orders")
