@@ -423,10 +423,9 @@ class RolloutDispatcher:
         ready, no permits). Returns True after issuing one task — the caller
         loops to keep scheduling.
         """
-        # Train rollouts use the env sampler's pool via the
-        # renderer/token train client. Eval always evaluates the policy and
-        # goes through the eval client (chat-completions) — the same path the
-        # legacy orchestrator used, so eval scores stay comparable.
+        # Both train and eval policy rollouts use renderer/token clients. This
+        # keeps the full prompt contract (including any unsampled generation
+        # prefix) identical across optimization and measurement.
         if group.kind == "eval":
             pool, model_name = self.policy_pool, self.policy.model_name
             live_sourced = True

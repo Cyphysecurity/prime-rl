@@ -457,9 +457,10 @@ class OrchestratorConfig(BaseConfig):
 
     renderer: RendererConfig = AutoRendererConfig()
     """Typed renderer config (``renderers.RendererConfig`` discriminated union), required —
-    training is renderer-only. Defaults to ``"auto"``, which resolves from
-    ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``. RL/OPD roll out through the renderer
-    client; SFT uses it to backfill tokens for its chat-completions teacher."""
+    live-policy sampling is renderer-only for both training and evaluation. Defaults to
+    ``"auto"``, which resolves from ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``.
+    RL/OPD and eval roll out through renderer clients; SFT uses it to backfill tokens for its
+    chat-completions teacher."""
 
     pool_size: int | None = Field(None, ge=1)
     """Number of renderer slots shared across concurrent rollouts. Bump
