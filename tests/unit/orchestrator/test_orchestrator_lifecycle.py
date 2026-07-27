@@ -52,6 +52,7 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         orchestrator.wait_for_policy_time = 0.0
 
         orchestrator.dispatcher = SimpleNamespace(
+            on_train_batch_shipped=MagicMock(),
             disable_train_scheduling=MagicMock(),
             cancel_inflight_train_rollouts=AsyncMock(return_value=3),
         )
@@ -112,6 +113,7 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
 
         assert orchestrator.progress.step == 2
         assert orchestrator.draining is True
+        orchestrator.dispatcher.on_train_batch_shipped.assert_called_once_with()
         orchestrator.dispatcher.disable_train_scheduling.assert_called_once_with()
         orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
         logged_metrics = orchestrator.monitor.log.call_args.args[0]
@@ -237,6 +239,8 @@ def test_main_loop_raises_when_train_group_budget_drains_before_batch():
             train_admission_exhausted_and_drained=True,
             train_groups_admitted=1,
             max_train_groups=1,
+            train_groups_admitted_this_batch=1,
+            max_train_groups_per_batch=None,
         )
         orchestrator.train_sink = SimpleNamespace(
             batch_progress=MagicMock(return_value=(6, 8, "rollouts")),
@@ -252,7 +256,8 @@ def test_main_loop_raises_when_train_group_budget_drains_before_batch():
             patch("prime_rl.orchestrator.orchestrator.asyncio.wait_for", new=timeout_once),
             pytest.raises(
                 RuntimeError,
-                match=r"admitted 1/1 train groups.*batch 6/8 rollouts.*step 1.*max_steps=2",
+                match=r"lifetime groups=1/1.*current-batch groups=1/unlimited.*"
+                r"batch 6/8 rollouts.*step 1.*max_steps=2",
             ),
         ):
             await orchestrator.main_loop()

@@ -131,6 +131,7 @@ class RolloutDispatcher:
         policy: Policy,
         max_inflight_rollouts: int,
         max_train_groups: int | None,
+        max_train_groups_per_batch: int | None,
         tasks_per_minute: float | None,
         max_off_policy_steps: int,
     ) -> None:
@@ -148,6 +149,8 @@ class RolloutDispatcher:
         self.inflight_permits = 0
         self.max_train_groups = max_train_groups
         self.train_groups_admitted = 0
+        self.max_train_groups_per_batch = max_train_groups_per_batch
+        self.train_groups_admitted_this_batch = 0
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(tasks_per_minute, time_period=60) if tasks_per_minute else None
         )
@@ -196,7 +199,15 @@ class RolloutDispatcher:
 
     @property
     def train_admission_exhausted(self) -> bool:
-        return self.max_train_groups is not None and self.train_groups_admitted >= self.max_train_groups
+        lifetime_exhausted = (
+            self.max_train_groups is not None
+            and self.train_groups_admitted >= self.max_train_groups
+        )
+        batch_exhausted = (
+            self.max_train_groups_per_batch is not None
+            and self.train_groups_admitted_this_batch >= self.max_train_groups_per_batch
+        )
+        return lifetime_exhausted or batch_exhausted
 
     @property
     def train_admission_exhausted_and_drained(self) -> bool:
@@ -239,6 +250,10 @@ class RolloutDispatcher:
         """Stop scheduling new train rollouts; in-flight train + any
         triggered eval drain naturally."""
         self.train_scheduling_disabled = True
+
+    def on_train_batch_shipped(self) -> None:
+        """Start a fresh per-batch group-admission budget."""
+        self.train_groups_admitted_this_batch = 0
 
     @property
     def max_off_policy_level(self) -> int:
@@ -386,6 +401,7 @@ class RolloutDispatcher:
         self.groups[gid] = fresh
         if kind == "train":
             self.train_groups_admitted += 1
+            self.train_groups_admitted_this_batch += 1
         return await self.schedule_group_rollout(gid, fresh)
 
     def next_fresh_group(self, kind: RolloutKind, envs) -> GroupState | None:

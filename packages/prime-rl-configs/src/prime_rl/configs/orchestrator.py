@@ -560,6 +560,13 @@ class OrchestratorConfig(BaseConfig):
     max_train_groups: int | None = Field(None, ge=1)
     """Per-orchestrator-process lifetime cap on fresh training groups. ``None`` is unlimited. Evaluation groups do not count."""
 
+    max_train_groups_per_batch: int | None = Field(None, ge=1)
+    """Maximum fresh training groups admitted while assembling one trainer
+    batch. ``None`` is unlimited. This is a fail-fast retry budget for runs
+    that replace filtered/invalid rollouts: if the effective batch is still
+    incomplete after the cap drains, the orchestrator stops instead of
+    collecting forever. The counter resets after each non-empty batch ships."""
+
     group_size: int = Field(1, ge=1, validation_alias=AliasChoices("group_size", "rollouts_per_example"))
     """Output sequences returned per example during training."""
 

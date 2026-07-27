@@ -58,6 +58,13 @@ CLI: `--orchestrator.train.env.0.env.taskset.id reverse-text-v1`.
 
 **Policy-synchronized eval** — set `orchestrator.eval.trigger_on_policy_update = true` when eval checkpoints must correspond to fully applied policy versions rather than trainer-batch admission. The startup cohort is stored at policy v0; intervals are policy-version intervals; the final policy is forced for finite runs; and the next update waits for the active eval to finish. This mode requires filesystem weight broadcast.
 
+**Bounded effective-batch collection** — enforcing filters are replaced until
+the trainer-bound batch is full. Set `orchestrator.max_train_groups_per_batch`
+to a finite retry budget so a pathological stream fails instead of collecting
+forever. The `censored_rollout` pre-batch filter is applied before
+group-relative scoring and excludes time/context/length-truncated outcomes
+without turning their placeholder zero rewards into negative credit.
+
 **`BaseModel | None` fields** — bare flag enables defaults; nested override enables and sets:
 
 ```bash

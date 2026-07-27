@@ -422,6 +422,7 @@ class Orchestrator:
             policy=self.policy,
             max_inflight_rollouts=config.max_inflight_rollouts,
             max_train_groups=config.max_train_groups,
+            max_train_groups_per_batch=config.max_train_groups_per_batch,
             tasks_per_minute=config.tasks_per_minute,
             max_off_policy_steps=config.max_off_policy_steps,
         )
@@ -548,7 +549,10 @@ class Orchestrator:
         max_steps_label = max_steps if max_steps is not None else "infinite"
         raise RuntimeError(
             "Train group admission exhausted before the requested training run completed: "
-            f"admitted {self.dispatcher.train_groups_admitted}/{self.dispatcher.max_train_groups} train groups; "
+            f"lifetime groups={self.dispatcher.train_groups_admitted}/"
+            f"{self.dispatcher.max_train_groups or 'unlimited'}; "
+            f"current-batch groups={self.dispatcher.train_groups_admitted_this_batch}/"
+            f"{self.dispatcher.max_train_groups_per_batch or 'unlimited'}; "
             f"batch {current}/{target} {unit}; "
             f"step {self.progress.step}, max_steps={max_steps_label}."
         )
@@ -641,6 +645,7 @@ class Orchestrator:
                 )
             return
         self.consecutive_empty_batches = 0
+        self.dispatcher.on_train_batch_shipped()
         n_trainable = sum(1 for r in batch.rollouts if r.is_trainable)
         if n_trainable / len(batch.rollouts) <= 0.1:
             get_logger().warning(

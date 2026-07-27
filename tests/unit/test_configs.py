@@ -304,6 +304,19 @@ def test_orchestrator_max_train_groups_is_optional_positive_and_roundtrips():
         OrchestratorConfig.model_validate({"max_train_groups": 0})
 
 
+def test_orchestrator_per_batch_group_cap_is_optional_positive_and_roundtrips():
+    default_config = OrchestratorConfig()
+    assert default_config.max_train_groups_per_batch is None
+
+    config = OrchestratorConfig.model_validate({"max_train_groups_per_batch": 16})
+    dumped = config.model_dump(exclude_none=True)
+    assert dumped["max_train_groups_per_batch"] == 16
+    assert OrchestratorConfig.model_validate(dumped).max_train_groups_per_batch == 16
+
+    with pytest.raises(ValidationError, match="max_train_groups_per_batch"):
+        OrchestratorConfig.model_validate({"max_train_groups_per_batch": 0})
+
+
 def test_policy_update_eval_requires_filesystem_weight_broadcast():
     config = {
         "renderer": {"name": "default"},
