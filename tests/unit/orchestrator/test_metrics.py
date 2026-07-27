@@ -192,6 +192,31 @@ def test_eval_avg_at_k_and_pass_k():
     assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
 
 
+def test_eval_effective_excludes_context_limit_and_timeout_censoring():
+    valid = [mk(reward=15 / 13, group_id=f"g{i}") for i in range(13)]
+    context_limited = [
+        mk(
+            reward=0.0,
+            group_id=f"g{i}",
+            is_truncated=True,
+            stop_condition="prompt_too_long",
+        )
+        for i in (13, 14)
+    ]
+    legacy_timeout = mk(
+        reward=0.0,
+        group_id="g15",
+        stop_condition="timeout_reached",
+    )
+    rollouts = EvalRollouts(valid + context_limited + [legacy_timeout])
+
+    assert rollouts.metrics.reward.mean() == pytest.approx(0.9375)
+    assert len(rollouts.effective) == 13
+    assert rollouts.effective.metrics.reward.mean() == pytest.approx(15 / 13)
+    assert rollouts.effective.group_size == rollouts.group_size
+    assert len(EvalRollouts([valid[0], mk(trainable=False)]).effective) == 1
+
+
 def test_compute_pass_metrics_matches_closed_form():
     out = compute_pass_metrics([1.0, 1.0, 0.0, 0.0])  # n=4, c=2
     assert out["pass@1"] == 1.0 - math.comb(2, 1) / math.comb(4, 1)

@@ -10,6 +10,23 @@ from prime_rl.orchestrator.watcher import WeightWatcher
 from prime_rl.utils.pathing import get_broadcast_dir
 
 
+class _RolloutPool(list):
+    def __init__(self, rollouts):
+        super().__init__(rollouts)
+        self.metrics = SimpleNamespace(to_wandb=MagicMock(return_value={}))
+
+    @property
+    def effective(self):
+        return self
+
+    @property
+    def rollouts(self):
+        return list(self)
+
+    def by_env(self):
+        return {}
+
+
 def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_path):
     async def run() -> None:
         orchestrator = Orchestrator.__new__(Orchestrator)
@@ -17,9 +34,10 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
             max_steps=1,
             output_dir=tmp_path,
             training_mode="rl",
+            bench=True,
         )
         orchestrator.progress = SimpleNamespace(
-            step=0,
+            step=1,
             total_tokens=0,
             total_samples=0,
             total_problems=0,
@@ -31,13 +49,13 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         orchestrator.teacher_inference = None
         orchestrator.usage_reporter = None
         orchestrator.heart = None
+        orchestrator.wait_for_policy_time = 0.0
 
         orchestrator.dispatcher = SimpleNamespace(
             disable_train_scheduling=MagicMock(),
             cancel_inflight_train_rollouts=AsyncMock(return_value=3),
         )
         orchestrator.sender = SimpleNamespace(send=AsyncMock())
-        orchestrator.metrics = SimpleNamespace(build=MagicMock(return_value={}))
         orchestrator.monitor = SimpleNamespace(
             log=MagicMock(),
             log_samples=MagicMock(),
@@ -53,22 +71,37 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         orchestrator.update_dispatch_gate = MagicMock()
         orchestrator.log_train_batch = MagicMock()
         orchestrator.maybe_trigger_eval = MagicMock()
+        orchestrator.train_envs = SimpleNamespace(
+            get=MagicMock(
+                return_value=SimpleNamespace(
+                    sampler=SimpleNamespace(samples_from_live_policy=False)
+                )
+            )
+        )
 
         rollout = SimpleNamespace(
-            model_dump=MagicMock(return_value={}),
+            is_trainable=True,
+            trainable=True,
+            to_record=MagicMock(return_value={}),
             reward=1.0,
-            advantage=0.5,
-            total_tokens=4,
+            scalar_advantage=MagicMock(return_value=0.5),
+            num_total_tokens=4,
+            num_input_tokens=2,
+            num_output_tokens=2,
             group_id="group-1",
+            env_name="test",
+            policy_version=0,
+            off_policy_steps=0,
         )
         batch = SimpleNamespace(
-            rollouts=[rollout],
-            samples=[object()],
-            metrics=SimpleNamespace(
-                n_trainable=1,
-                num_prefill_tokens=2,
-                num_decode_tokens=2,
-            ),
+            rollouts=_RolloutPool([rollout]),
+            samples=[
+                SimpleNamespace(
+                    mask=[False, True, True, True],
+                    advantages=[0.0, 0.0, 0.5, -0.5],
+                    rl_weights=None,
+                )
+            ],
         )
 
         with (
@@ -77,10 +110,14 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         ):
             await orchestrator.finalize_train_batch(batch)
 
-        assert orchestrator.progress.step == 1
+        assert orchestrator.progress.step == 2
         assert orchestrator.draining is True
         orchestrator.dispatcher.disable_train_scheduling.assert_called_once_with()
         orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
+        logged_metrics = orchestrator.monitor.log.call_args.args[0]
+        assert logged_metrics["batch/rl_advantage_tokens"] == 3.0
+        assert logged_metrics["batch/zero_advantage_tokens"] == 1.0
+        assert logged_metrics["batch/zero_advantage_token_rate"] == pytest.approx(1 / 3)
 
     asyncio.run(run())
 

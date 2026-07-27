@@ -150,7 +150,9 @@ At runtime, each env's resolved config builds two objects: a `Sampler` (`prime_r
 Each class owns its hooks outright — reading one top to bottom reads the algorithm, and everything on the class is an override point. The two hooks are one scope-and-timing ladder — the wider scope is unlocked by a later barrier, so the two axes coincide. Each is handed the `Rollout` directly — the env's typed trace (`reward`, `nodes`, `num_turns`, ...) with `samples` attached, plus `assign_advantages` to write credit:
 
 - `async score_rollout(rollout)` — one rollout, **on arrival** (as it's tokenized, before its group is complete): rollout-local credit (`rollout.assign_advantages(...)`, scalar broadcast or per-token), observation ce weights, **or** model I/O — query a reference pool (e.g. `self.teacher_pool`, connected in `setup()` via `self.connect(...)`, or the live `self.policy_pool` for opsd) and attach per-token results (e.g. teacher logprobs) with bounded concurrency. No siblings. `echo` weights observation tokens here, identifying env-provided observation nodes by their non-sampled status and source step role attribution, applying the optional user filter, and writing the `ce_weights` stream. Model I/O runs *before* the pre-batch filters, so it pays compute on rollouts that may then be filtered out.
-- `score_group(group)` — the cohort, **before filtering** (filters read the streams), synchronous: group-relative credit (GRPO/MaxRL baselines). `group` is a list of `Rollout`.
+- `score_group(group)` — the scoreable cohort, after enforcing pre-score
+  censoring but before ordinary filters (which read the streams), synchronous:
+  group-relative credit (GRPO/MaxRL baselines). `group` is a list of `Rollout`.
 
 The pipeline drives the hooks through two non-virtual methods it never looks inside: `algorithm.finalize_rollout(rollout)` per arrival (rollout-local scoring + reference I/O) and `algorithm.finalize_group(rollouts)` per group (scoring + wire stamping; after this the records are frozen — groups die at stamping). Sample construction (interleaving) is pure pipeline — observation-token provenance is available through structural attribution (`node.sampled`, `node.is_content`) for any algorithm that trains on env-provided tokens.
 
@@ -372,8 +374,15 @@ Filters drop rollouts between scoring and training. Built-ins (composable):
 | `gibberish` | Drops rollouts whose mean log-prob fall below a threshold — usually a sign of degenerate output. |
 | `repetition` | Drops rollouts with high n-gram repetition. |
 | `zero_advantage` | Drops rollouts whose advantage is zero, so the trainer doesn't waste tokens on them. |
+| `censored_rollout` | Drops timeout/context/length-truncated rollouts before group scoring, so an unknown outcome's placeholder reward cannot alter the GRPO baseline. |
 
-The default `[orchestrator]` config registers all three in both filter slots: `post_batch_filters` enforce by default (flagged rollouts are recorded but not shipped to the trainer), while `pre_batch_filters` run in monitor mode (`enforce = false`); flip `enforce = true` there to drop matching rollouts before they consume a slot in the batch. Setting a slot replaces its defaults wholesale:
+The default `[orchestrator]` config registers the first three in both filter
+slots. `pre_batch_filters` run first in monitor mode (`enforce = false`), while
+`post_batch_filters` run after group scoring and enforce by default.
+`censored_rollout` is opt-in and belongs in `pre_batch_filters`; when enforced,
+it is the one filter applied before group scoring. Enforced matches are
+recorded but do not consume a rollout slot or token budget in the
+trainer-bound batch. Setting a slot replaces its defaults wholesale:
 
 ```toml
 [[orchestrator.post_batch_filters]]
@@ -384,7 +393,7 @@ type = "repetition"
 threshold = 0.4
 ```
 
-Filtered rollouts still appear in W&B distributions, just not in the trainer batch — useful for spotting whether filtering is doing its job.
+Every configured filter records its detection independently, including when another filter enforces the drop. Filtered rollouts still appear in W&B distributions, just not in the trainer batch — useful for spotting whether filtering is doing its job.
 
 ## Multi-Turn Trajectories
 

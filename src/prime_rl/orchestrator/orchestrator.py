@@ -677,8 +677,8 @@ class Orchestrator:
             if self.train_envs.get(r.env_name).sampler.samples_from_live_policy:
                 r.off_policy_steps = (step - 1) - r.policy_version
 
-        # The effective (clean, trained-on) subset lands in the per-step ``effective`` trace file
-        # at ship time; the full arrival window already streamed into ``all`` on arrival.
+        # The effective (clean, trained-on) cohort lands in the per-step ``effective`` trace file
+        # at ship time; every completed trace already streamed into ``all`` on arrival.
         # to_record drops the per-node training tensors — they're for training, not the rollout
         # record, and can't round-trip json (raw numpy bytes).
         effective = batch.rollouts.effective
@@ -693,7 +693,7 @@ class Orchestrator:
         trim_process_memory()
 
         # Rollout metrics over the {agg,<env>} × {all,effective} matrix. ``batch.rollouts`` is the
-        # full arrival window (errored + filtered included); ``.effective`` is the clean subset.
+        # shipment window (accumulated drops + this clean cohort); ``.effective`` is the cohort.
         metrics: dict[str, float] = {}
         for subset, pool in (("all", batch.rollouts), ("effective", effective)):
             metrics |= pool.metrics.to_wandb(prefix="train/agg", subset=subset)
@@ -701,8 +701,8 @@ class Orchestrator:
                 metrics |= env_pool.metrics.to_wandb(prefix=f"train/{env_name}", subset=subset)
 
         # Progress / timing / env-share / pre-filter accounting (assembled here, not in the metrics
-        # objects). ``num_tokens`` is over the full arrival window; the input/output breakdown is over
-        # the effective (shipped) subset, summing the same ``vf.Trace`` token properties the metric
+        # objects). ``num_tokens`` is over the shipment window; the input/output breakdown is over
+        # the effective (shipped) cohort, summing the same ``vf.Trace`` token properties the metric
         # matrix reports.
         num_tokens = sum(r.num_total_tokens for r in batch.rollouts)
         num_input = sum(r.num_input_tokens for r in effective)
@@ -723,6 +723,24 @@ class Orchestrator:
             "time/wait_for_policy": self.wait_for_policy_time,
             "step": step,
         }
+        rl_advantage_tokens = 0
+        zero_advantage_tokens = 0
+        for sample in batch.samples:
+            advantages = getattr(sample, "advantages", None)
+            if advantages is None:
+                continue
+            rl_weights = getattr(sample, "rl_weights", None)
+            for idx, (is_sampled, advantage) in enumerate(zip(sample.mask, advantages, strict=True)):
+                has_rl_credit = is_sampled and (rl_weights is None or rl_weights[idx] != 0.0)
+                if not has_rl_credit:
+                    continue
+                rl_advantage_tokens += 1
+                zero_advantage_tokens += advantage == 0.0
+        metrics["batch/rl_advantage_tokens"] = float(rl_advantage_tokens)
+        metrics["batch/zero_advantage_tokens"] = float(zero_advantage_tokens)
+        metrics["batch/zero_advantage_token_rate"] = (
+            zero_advantage_tokens / rl_advantage_tokens if rl_advantage_tokens else 0.0
+        )
         for env_name, env_pool in batch.rollouts.by_env().items():
             metrics[f"batch/{env_name}"] = len(env_pool) / len(batch.rollouts)
         if self.train_sink.pre_filter_seen > 0:

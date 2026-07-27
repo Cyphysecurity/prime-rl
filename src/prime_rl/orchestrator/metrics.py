@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
+from prime_rl.orchestrator.filters import is_censored_rollout
 from prime_rl.orchestrator.utils import compute_pass_metrics
 
 if TYPE_CHECKING:
@@ -374,10 +375,15 @@ class TrainRollouts:
 
 
 class EvalRollouts:
-    """A list of eval rollouts (errored + untrainable included). ``effective`` is the
-    non-errored trainable subset (a view).
-    ``group_size`` (rollouts per example, the ``avg@k`` k) is derived from the full epoch and carried
-    onto ``effective`` so both subsets share one stable key; ``metrics`` builds ``EvalMetrics``."""
+    """A list of eval rollouts (errored, censored, and untrainable included).
+
+    ``effective`` is the trainable valid-outcome subset: errors, context-limit
+    truncations, timeouts, and auxiliary traces are excluded rather than
+    treated as zero-reward policy observations. ``group_size`` (rollouts per
+    example, the ``avg@k`` k) is derived from the full epoch and carried onto
+    ``effective`` so both subsets share one stable key; ``metrics`` builds
+    ``EvalMetrics``.
+    """
 
     def __init__(self, rollouts: list[Rollout] | None = None, group_size: int | None = None) -> None:
         self.rollouts = rollouts if rollouts is not None else []
@@ -405,7 +411,14 @@ class EvalRollouts:
 
     @property
     def effective(self) -> EvalRollouts:
-        return EvalRollouts([r for r in self.rollouts if not r.has_error and r.trainable], group_size=self.group_size)
+        return EvalRollouts(
+            [
+                r
+                for r in self.rollouts
+                if not r.has_error and r.trainable and not is_censored_rollout(r)
+            ],
+            group_size=self.group_size,
+        )
 
     @property
     def metrics(self) -> EvalMetrics:

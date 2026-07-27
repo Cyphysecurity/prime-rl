@@ -3,10 +3,16 @@ import uuid
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.orchestrator import GibberishFilterConfig, RepetitionFilterConfig
+from prime_rl.configs.orchestrator import (
+    CensoredRolloutFilterConfig,
+    GibberishFilterConfig,
+    RepetitionFilterConfig,
+)
 from prime_rl.orchestrator.filters import (
+    CensoredRolloutFilter,
     GibberishFilter,
     RepetitionFilter,
+    ZeroAdvantageFilter,
     apply_filters,
     setup_filter,
     setup_filters,
@@ -236,6 +242,39 @@ def test_setup_filter_repetition_enforce():
     assert repetition_filter.enforce is True
 
 
+def test_censored_rollout_filter_detects_resource_truncation_only():
+    censored_filter = setup_filter(CensoredRolloutFilterConfig(), vocab_size=128_000)
+    assert isinstance(censored_filter, CensoredRolloutFilter)
+    assert censored_filter.before_group_scoring is True
+
+    timeout = _make_rollout([1], [-1.0])
+    timeout.stop_condition = "timeout_reached"
+    assert censored_filter.check(timeout).detected is True
+
+    completed_failure = _make_rollout([1], [-1.0], reward=0.0)
+    completed_failure.stop_condition = "has_final_env_response"
+    assert censored_filter.check(completed_failure).detected is False
+
+    resolved_length = _make_rollout([1], [-1.0], reward=0.0)
+    resolved_length.stop_condition = "has_final_env_response"
+    resolved_length.nodes[-1].sampled = True
+    resolved_length.calls = [vf.ModelCall(node=0, finish_reason="length")]
+    resolved_length.info = {
+        "resolved_generation_truncation": {
+            "count": 1,
+            "reason": "unclosed_private_reasoning",
+        }
+    }
+    assert resolved_length.is_truncated is False
+    assert censored_filter.check(resolved_length).detected is False
+
+    unresolved_length = _make_rollout([1], [-1.0], reward=0.0)
+    unresolved_length.stop_condition = "has_final_env_response"
+    unresolved_length.nodes[-1].sampled = True
+    unresolved_length.calls = [vf.ModelCall(node=0, finish_reason="length")]
+    assert censored_filter.check(unresolved_length).detected is True
+
+
 def test_setup_filters_multiple():
     configs = [
         GibberishFilterConfig(),
@@ -288,7 +327,7 @@ def test_apply_filters_preserves_clean_rollouts():
     assert rollout.is_filtered is False
 
 
-def test_apply_filters_first_filter_wins():
+def test_apply_filters_records_all_matches():
     gibberish_filter = _make_gibberish_filter(enforce=True)
     repetition_filter = _make_repetition_filter(window=2, enforce=True)
 
@@ -301,7 +340,22 @@ def test_apply_filters_first_filter_wins():
     apply_filters([gibberish_filter, repetition_filter], [rollout])
 
     assert rollout.stop_condition is None
-    assert rollout.filter_results == {"gibberish": True, "repetition": False}
+    assert rollout.filter_results == {"gibberish": True, "repetition": True}
+    assert rollout.is_filtered is True
+
+
+def test_apply_filters_monitor_match_does_not_shield_enforced_match():
+    gibberish_filter = _make_gibberish_filter(enforce=False)
+    zero_advantage_filter = ZeroAdvantageFilter(name="zero_advantage", enforce=True)
+    rollout = _make_rollout(
+        completion_ids=[120_000],
+        completion_logprobs=[gibberish_filter.logprob_threshold - 1.0],
+    )
+    rollout.advantages = [0.0]
+
+    apply_filters([gibberish_filter, zero_advantage_filter], [rollout])
+
+    assert rollout.filter_results == {"gibberish": True, "zero_advantage": True}
     assert rollout.is_filtered is True
 
 

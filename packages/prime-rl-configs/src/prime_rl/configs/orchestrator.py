@@ -395,8 +395,21 @@ class ZeroAdvantageFilterConfig(BaseConfig):
     """When True, skip detected rollouts entirely so they are not sent to the trainer. When False, only track detection metrics."""
 
 
+class CensoredRolloutFilterConfig(BaseConfig):
+    type: Literal["censored_rollout"] = "censored_rollout"
+
+    enforce: bool = True
+    """When True, exclude resource-truncated rollouts before group-relative
+    advantages are calculated. A timeout or context/length limit does not
+    establish a behavioral reward, so treating its placeholder zero as a
+    failure would create false negative credit."""
+
+
 FilterConfig: TypeAlias = Annotated[
-    GibberishFilterConfig | RepetitionFilterConfig | ZeroAdvantageFilterConfig,
+    GibberishFilterConfig
+    | RepetitionFilterConfig
+    | ZeroAdvantageFilterConfig
+    | CensoredRolloutFilterConfig,
     Field(discriminator="type"),
 ]
 
@@ -495,8 +508,9 @@ class OrchestratorConfig(BaseConfig):
         RepetitionFilterConfig(),
         ZeroAdvantageFilterConfig(),
     ]
-    """Filters applied *after* a batch has been assembled. Each filter annotates each rollout;
-    rollouts flagged by an enforcing filter are still recorded but not shipped to the trainer."""
+    """Filters evaluated after each group is finalized and before its survivors enter the batch.
+    Each filter annotates every rollout; enforcing matches remain in traces and metrics but do not
+    consume trainer-bound rollout or token budget."""
 
     log: LogConfig = LogConfig()
 
