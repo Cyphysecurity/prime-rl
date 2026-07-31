@@ -191,6 +191,65 @@ def test_env_algo_overrides_top_level():
     assert reloaded.train.env[0].algo is not None and reloaded.train.env[0].algo.type == "grpo"
 
 
+def test_grpo_reference_anchor_roundtrips():
+    config = OrchestratorConfig.model_validate(
+        {
+            "algo": {
+                "type": "grpo",
+                "advantage_normalization": "std",
+                "advantage_max_abs": 2.0,
+                "loss_normalization": "rollout",
+                "reference_anchor": {
+                    "weight": 0.05,
+                    "teacher": {
+                        "name": "org/sft-warm-start",
+                        "base_url": ["http://reference:8001/v1"],
+                    },
+                },
+            }
+        }
+    )
+    reloaded = OrchestratorConfig.model_validate(config.model_dump(exclude_none=True))
+    assert reloaded.algo.type == "grpo"
+    assert reloaded.algo.advantage_normalization == "std"
+    assert reloaded.algo.advantage_max_abs == 2.0
+    assert reloaded.algo.loss_normalization == "rollout"
+    assert reloaded.algo.reference_anchor is not None
+    assert reloaded.algo.reference_anchor.weight == 0.05
+    assert reloaded.algo.reference_anchor.teacher.name == "org/sft-warm-start"
+
+
+def test_adaptive_task_sampling_roundtrips_on_train_environment():
+    config = OrchestratorConfig.model_validate(
+        {
+            "train": {
+                "env": [
+                    {
+                        "id": "legacy-env",
+                        "adaptive_task_sampling": {
+                            "metadata_path": "/data/task-metadata.jsonl",
+                            "uniform_floor": 0.25,
+                            "min_samples_per_task": 2,
+                        },
+                    }
+                ]
+            }
+        }
+    )
+
+    sampling = config.train.env[0].adaptive_task_sampling
+    assert sampling is not None
+    assert sampling.metadata_path == Path("/data/task-metadata.jsonl")
+    assert sampling.uniform_floor == 0.25
+    assert sampling.min_samples_per_task == 2
+    assert (
+        OrchestratorConfig.model_validate(
+            config.model_dump(exclude_none=True)
+        ).train.env[0].adaptive_task_sampling
+        == sampling
+    )
+
+
 def test_trainer_enable_token_export_cli_flag():
     assert not cli(TrainerConfig, args=[]).enable_token_export
     assert cli(TrainerConfig, args=["--enable-token-export"]).enable_token_export

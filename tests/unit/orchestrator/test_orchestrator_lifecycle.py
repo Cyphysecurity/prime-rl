@@ -13,7 +13,10 @@ from prime_rl.utils.pathing import get_broadcast_dir
 class _RolloutPool(list):
     def __init__(self, rollouts):
         super().__init__(rollouts)
-        self.metrics = SimpleNamespace(to_wandb=MagicMock(return_value={}))
+        self.metrics = SimpleNamespace(
+            to_wandb=MagicMock(return_value={}),
+            zero_advantage_group_diagnostics=MagicMock(return_value=[]),
+        )
 
     @property
     def effective(self):

@@ -275,6 +275,13 @@ class RolloutMetrics:
 class TrainMetrics(RolloutMetrics):
     """Common metrics plus the reward distribution and filter-pipeline rates."""
 
+    ZERO_ADVANTAGE_TOLERANCE = 1e-8
+    ZERO_ADVANTAGE_REASONS = (
+        "all_zero_reward",
+        "constant_nonzero_reward",
+        "credit_collapse",
+    )
+
     @property
     def reward(self) -> Stat:
         return Stat([float(r.reward) for r in self.rollouts])
@@ -294,6 +301,63 @@ class TrainMetrics(RolloutMetrics):
             name: sum(1 for r in self.rollouts if r.filter_results.get(name)) / len(self.rollouts) for name in names
         }
 
+    def zero_advantage_group_diagnostics(self) -> list[dict[str, Any]]:
+        """Task-placeable diagnostics for scored groups carrying no RL signal.
+
+        Unassigned traces are ignored so reference-KL / CE algorithms are not
+        mislabeled. A partially observed GRPO group is classified from the
+        survivors that actually received advantages.
+        """
+        groups: dict = {}
+        for rollout in self.rollouts:
+            task = getattr(rollout, "task", None)
+            task_data = getattr(task, "data", None)
+            key = (rollout.env_name, getattr(task_data, "idx", None), rollout.group_id)
+            groups.setdefault(key, []).append(rollout)
+
+        diagnostics: list[dict[str, Any]] = []
+        tolerance = self.ZERO_ADVANTAGE_TOLERANCE
+        for (env_name, task_idx, group_id), group in groups.items():
+            scored = [r for r in group if getattr(r, "advantages", None) is not None]
+            if not scored or any(any(abs(advantage) > tolerance for advantage in r.advantages) for r in scored):
+                continue
+            rewards = [float(r.reward) for r in scored]
+            if all(abs(reward) <= tolerance for reward in rewards):
+                reason = "all_zero_reward"
+            elif max(rewards) - min(rewards) <= tolerance:
+                reason = "constant_nonzero_reward"
+            else:
+                reason = "credit_collapse"
+            diagnostics.append(
+                {
+                    "env_name": env_name,
+                    "task_idx": task_idx,
+                    "group_id": str(group_id),
+                    "reason": reason,
+                }
+            )
+        return diagnostics
+
+    def zero_advantage_group_metrics(self) -> dict[str, float]:
+        """Counts/rates for no-signal RL groups, with an aggregate reason split."""
+        scored_group_ids = set()
+        for rollout in self.rollouts:
+            if getattr(rollout, "advantages", None) is None:
+                continue
+            task = getattr(rollout, "task", None)
+            task_data = getattr(task, "data", None)
+            scored_group_ids.add((rollout.env_name, getattr(task_data, "idx", None), rollout.group_id))
+        diagnostics = self.zero_advantage_group_diagnostics()
+        total = len(scored_group_ids)
+        metrics = {
+            "count": float(len(diagnostics)),
+            "rate": len(diagnostics) / total if total else 0.0,
+            "scored_count": float(total),
+        }
+        for reason in self.ZERO_ADVANTAGE_REASONS:
+            metrics[f"reason/{reason}/count"] = float(sum(d["reason"] == reason for d in diagnostics))
+        return metrics
+
     def to_wandb(self, *, prefix: str, subset: Subset) -> dict[str, float]:
         out = super().to_wandb(prefix=prefix, subset=subset)
         if not self.rollouts:
@@ -303,6 +367,7 @@ class TrainMetrics(RolloutMetrics):
         out[f"{p}/is_trainable/mean"] = self.is_trainable.mean()
         out[f"{p}/is_filtered/mean"] = self.is_filtered.mean()
         out |= {f"{p}/filters/{k}/mean": v for k, v in self.filter_rates().items()}
+        out |= {f"{p}/zero_advantage_groups/{k}": v for k, v in self.zero_advantage_group_metrics().items()}
         return out
 
 

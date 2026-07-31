@@ -292,15 +292,18 @@ def compute_loss(
     ce_weights: list[Float[Tensor, " seq_i"]] | None,
     ref_kl_weights: list[Float[Tensor, " seq_i"]] | None,
     rl_loss_fn: LossFn,
-    rl_scale: int,
-    ce_scale: int,
-    ref_kl_scale: int,
+    rl_scale: float,
+    ce_scale: float,
+    ref_kl_scale: float,
+    rl_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
+    ce_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
+    ref_kl_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
 
     The loss is a sum of three components, each running over its own per-token
-    weight stream and normalized by its own global token count:
+    weight stream and normalized by its own global normalization mass:
 
     - rl → ``rl_loss_fn`` (built by ``setup_rl_loss_fn``) on
       ``loss_mask & (rl_weights != 0)``; an absent stream means weight 1.0 on
@@ -308,10 +311,12 @@ def compute_loss(
     - ce → ``ce_loss_fn`` (masked NLL) on ``ce_weights != 0``.
     - ref_kl → ``ref_kl_loss_fn`` on ``ref_kl_weights != 0``.
 
-    A weight scales its component's per-token loss; 0.0 removes the token from
-    the component's mask and denominator. Per-component normalization keeps the
-    components from diluting each other: a token only enters the denominator of
-    the components it belongs to.
+    A component weight scales its per-token loss; 0.0 removes the token from
+    the component's mask and denominator. An optional normalization weight
+    independently controls the member's averaging mass. With absent
+    normalization streams every member has mass 1.0 (global token averaging).
+    Reciprocal per-rollout member counts make each rollout contribute one unit
+    of mass even when it spans multiple sequences.
 
     Args:
         trainer_logprobs: Log probabilities for each sequence
@@ -323,9 +328,12 @@ def compute_loss(
         ce_weights: Per-token ce weights for each sequence, or None (no ce component)
         ref_kl_weights: Per-token ref_kl weights for each sequence, or None (no ref_kl component)
         rl_loss_fn: Loss fn for the rl component from setup_rl_loss_fn()
-        rl_scale: Global rl-token count normalizing the rl component
-        ce_scale: Global ce-token count normalizing the ce component
-        ref_kl_scale: Global ref_kl-token count normalizing the ref_kl component
+        rl_scale: Global rl normalization mass
+        ce_scale: Global ce normalization mass
+        ref_kl_scale: Global ref_kl normalization mass
+        rl_normalization_weights: Per-token rl averaging weights, or None (1.0 on members)
+        ce_normalization_weights: Per-token ce averaging weights, or None (1.0 on members)
+        ref_kl_normalization_weights: Per-token ref_kl averaging weights, or None (1.0 on members)
 
     Returns:
         Tuple of (scaled_loss, aggregated_metrics)
@@ -341,6 +349,12 @@ def compute_loss(
         ce_weights = [None] * n
     if ref_kl_weights is None:
         ref_kl_weights = [None] * n
+    if rl_normalization_weights is None:
+        rl_normalization_weights = [None] * n
+    if ce_normalization_weights is None:
+        ce_normalization_weights = [None] * n
+    if ref_kl_normalization_weights is None:
+        ref_kl_normalization_weights = [None] * n
 
     def run_loss_fn(loss_fn: LossFn, inputs: LossInputs) -> Tensor:
         result = loss_fn(inputs)
@@ -355,7 +369,7 @@ def compute_loss(
     rl_loss = trainer_logprobs[0].sum() * 0.0
     ce_loss = 0.0
     ref_kl_loss = 0.0
-    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w in zip(
+    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, rl_norm, ce_norm, ref_kl_norm in zip(
         trainer_logprobs,
         inference_logprobs,
         ref_logprobs,
@@ -364,6 +378,9 @@ def compute_loss(
         rl_weights,
         ce_weights,
         ref_kl_weights,
+        rl_normalization_weights,
+        ce_normalization_weights,
+        ref_kl_normalization_weights,
     ):
 
         def make_inputs(component_mask: Bool[Tensor, " seq"], weights: Float[Tensor, " seq"] | None) -> LossInputs:
@@ -376,20 +393,33 @@ def compute_loss(
                 loss_weights=weights,
             )
 
+        def combine_weights(
+            component_weights: Float[Tensor, " seq"] | None,
+            normalization_weights: Float[Tensor, " seq"] | None,
+        ) -> Float[Tensor, " seq"] | None:
+            if normalization_weights is None:
+                return component_weights
+            if component_weights is None:
+                return normalization_weights
+            return component_weights * normalization_weights
+
         if rl_w is None:
-            rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(mask, None))
+            rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(mask, combine_weights(None, rl_norm)))
         else:
             rl_mask = mask & (rl_w != 0)
             if bool(rl_mask.any()):
-                rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(rl_mask, rl_w))
+                rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(rl_mask, combine_weights(rl_w, rl_norm)))
         if ce_w is not None:
             ce_mask = ce_w != 0
             if bool(ce_mask.any()):
-                ce_loss = ce_loss + run_loss_fn(ce_loss_fn, make_inputs(ce_mask, ce_w))
+                ce_loss = ce_loss + run_loss_fn(ce_loss_fn, make_inputs(ce_mask, combine_weights(ce_w, ce_norm)))
         if ref_kl_w is not None:
             ref_kl_mask = ref_kl_w != 0
             if bool(ref_kl_mask.any()):
-                ref_kl_loss = ref_kl_loss + run_loss_fn(ref_kl_loss_fn, make_inputs(ref_kl_mask, ref_kl_w))
+                ref_kl_loss = ref_kl_loss + run_loss_fn(
+                    ref_kl_loss_fn,
+                    make_inputs(ref_kl_mask, combine_weights(ref_kl_w, ref_kl_norm)),
+                )
 
     scaled_loss = rl_loss / rl_scale + ce_loss / ce_scale + ref_kl_loss / ref_kl_scale
 

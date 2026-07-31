@@ -92,6 +92,50 @@ class TrainSamplingConfig(BaseConfig):
         return data
 
 
+class AdaptiveTaskSamplingConfig(BaseConfig):
+    """Feedback-driven sampling for a finite taskset.
+
+    The sampler first gives every task ``min_samples_per_task`` exposures,
+    then mixes a uniform coverage draw with an adaptive app/difficulty-stratified
+    draw. Outcome statistics are updated only from scoreable groups.
+    """
+
+    metadata_path: Path | None = None
+    """JSONL task metadata for legacy environments, in dataset-index order.
+    Each row must contain ``task_idx``, ``app``, and ``difficulty``. Native v1
+    tasksets carry those fields in their task data and do not need a sidecar."""
+
+    uniform_floor: float = Field(0.2, ge=0.0, le=1.0)
+    """Probability of a task-uniform draw after initial coverage."""
+
+    min_samples_per_task: int = Field(1, ge=1)
+    """Minimum sampled groups per task before adaptive re-sampling begins."""
+
+    reward_variance_weight: float = Field(0.45, ge=0.0)
+    """Weight on observed within-group reward variance."""
+
+    nonzero_rate_weight: float = Field(0.30, ge=0.0)
+    """Weight on the observed nonzero-reward rate."""
+
+    approval_rate_weight: float = Field(0.15, ge=0.0)
+    """Weight on the environment's ``approved`` rollout metric."""
+
+    staleness_weight: float = Field(0.10, ge=0.0)
+    """Weight on time since the task was last sampled."""
+
+    @model_validator(mode="after")
+    def validate_adaptive_weights(self):
+        if (
+            self.reward_variance_weight
+            + self.nonzero_rate_weight
+            + self.approval_rate_weight
+            + self.staleness_weight
+            <= 0
+        ):
+            raise ValueError("adaptive task sampling needs at least one positive priority weight")
+        return self
+
+
 class EvalSamplingConfig(BaseConfig):
     temperature: float | None = Field(None, ge=0, le=2.0)
     """Sampling temperature. None defers to the inference server default."""
@@ -218,6 +262,11 @@ class TrainEnvConfig(EnvConfig):
     """Shuffle a finite taskset at startup and between epochs. Disable only
     when the environment deliberately exposes a deterministic curriculum order;
     that order is checkpointed and restored exactly like a shuffled schedule."""
+
+    adaptive_task_sampling: AdaptiveTaskSamplingConfig | None = None
+    """Optional checkpointed feedback sampler for this finite environment.
+    It supersedes sequential/shuffled cursor traversal while retaining an
+    explicit task-uniform coverage floor."""
 
     algo: AlgoConfig | None = None
     """Training algorithm for this env. Inherits from the top-level

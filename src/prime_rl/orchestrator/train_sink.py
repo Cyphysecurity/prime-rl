@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 
 from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.envs import TrainEnvs
@@ -60,6 +61,7 @@ class TrainSink:
         token_batch_size: int | None,
         pre_filters: list[RolloutFilter],
         post_filters: list[RolloutFilter],
+        group_observer: Callable[..., None] | None = None,
     ) -> None:
         assert (batch_size is None) != (token_batch_size is None), (
             "Exactly one of batch_size / token_batch_size must be set"
@@ -77,6 +79,7 @@ class TrainSink:
         self.pre_group_filters = [filt for filt in pre_filters if getattr(filt, "before_group_scoring", False)]
         self.pre_filters = [filt for filt in pre_filters if not getattr(filt, "before_group_scoring", False)]
         self.post_filters = post_filters
+        self.group_observer = group_observer
 
         # Errored/filtered/untrainable observations waiting to accompany the
         # next real shipment. Clean survivors live in ``pending_batch`` and
@@ -225,6 +228,14 @@ class TrainSink:
         env = self.train_envs.get(env_name)
         if (num_errored > 0 or censored) and env.requires_group_scoring:
             self.pending_observations.rollouts.extend(group)
+            self._observe_group(
+                env_name,
+                task_idx,
+                rewards=None,
+                scored_rollouts=[],
+                admitted=False,
+                trainable=False,
+            )
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
                 f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}) | "
@@ -237,6 +248,14 @@ class TrainSink:
         self.pending_observations.rollouts.extend(untrainable)
 
         if not scored_survivors:
+            self._observe_group(
+                env_name,
+                task_idx,
+                rewards=None,
+                scored_rollouts=[],
+                admitted=False,
+                trainable=False,
+            )
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
                 f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}, "
@@ -285,6 +304,7 @@ class TrainSink:
         # monitoring detections on rollouts rejected by another filter.
         if self.post_filters:
             apply_filters(self.post_filters, candidates)
+        admitted_rollouts: list[Rollout] = []
         for r in candidates:
             if r.is_filtered:
                 self.pending_observations.append(r)
@@ -293,9 +313,19 @@ class TrainSink:
                     if hit:
                         filtered_by_name[name] = filtered_by_name.get(name, 0) + 1
                 continue
+            admitted_rollouts.append(r)
             self.pending_batch.append(r)
             if self.token_batch_size is not None:
                 self.pending_tokens += payload_tokens(r)
+
+        self._observe_group(
+            env_name,
+            task_idx,
+            rewards=[float(r.reward) for r in scored_survivors],
+            scored_rollouts=scored_survivors,
+            admitted=bool(admitted_rollouts),
+            trainable=any(r.is_trainable for r in admitted_rollouts),
+        )
 
         # Per-group summary. One line per finalized group; per-filter
         # detection breakdown lives at debug level in ``apply_filters``
@@ -307,6 +337,29 @@ class TrainSink:
             f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}, "
             f"untrainable={len(untrainable)}, filtered={num_filtered}) | "
             f"reward={avg_reward:.4f} | filters: {filter_str}"
+        )
+
+    def _observe_group(
+        self,
+        env_name: str,
+        task_idx: int,
+        *,
+        rewards: list[float] | None,
+        scored_rollouts: list[Rollout],
+        admitted: bool,
+        trainable: bool,
+    ) -> None:
+        if self.group_observer is None:
+            return
+        approvals = [float(r.metrics["approved"]) for r in scored_rollouts if "approved" in r.metrics]
+        approval_rate = sum(approvals) / len(approvals) if approvals else None
+        self.group_observer(
+            env_name,
+            task_idx,
+            rewards=rewards,
+            approval_rate=approval_rate,
+            admitted=admitted,
+            trainable=trainable,
         )
 
     def process_batch(self) -> TrainBatch:

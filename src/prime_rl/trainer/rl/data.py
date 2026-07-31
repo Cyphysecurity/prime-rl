@@ -53,6 +53,9 @@ class TensorMicroBatch(TypedDict):
     rl_weights: Float[Tensor, "batch seq"] | None
     ce_weights: Float[Tensor, "batch seq"] | None
     ref_kl_weights: Float[Tensor, "batch seq"] | None
+    rl_normalization_weights: Float[Tensor, "batch seq"] | None
+    ce_normalization_weights: Float[Tensor, "batch seq"] | None
+    ref_kl_normalization_weights: Float[Tensor, "batch seq"] | None
 
     # Packer-derived metadata used for run-local debug exports.
     run_id: str | None
@@ -137,6 +140,9 @@ class FakeDataLoader:
             "rl_weights": None,
             "ce_weights": None,
             "ref_kl_weights": None,
+            "rl_normalization_weights": None,
+            "ce_normalization_weights": None,
+            "ref_kl_normalization_weights": None,
             "run_id": None,
             "run_step": None,
         }
@@ -170,6 +176,9 @@ class FakeDataLoader:
             "rl_weights": None,
             "ce_weights": None,
             "ref_kl_weights": None,
+            "rl_normalization_weights": None,
+            "ce_normalization_weights": None,
+            "ref_kl_normalization_weights": None,
             "run_id": None,
             "run_step": None,
         }
@@ -273,6 +282,17 @@ class DataLoader:
             else None,
             ref_kl_weights=torch.tensor(micro_batch.ref_kl_weights, dtype=torch.float).unsqueeze(0)
             if micro_batch.ref_kl_weights is not None
+            else None,
+            rl_normalization_weights=torch.tensor(micro_batch.rl_normalization_weights, dtype=torch.float).unsqueeze(0)
+            if micro_batch.rl_normalization_weights is not None
+            else None,
+            ce_normalization_weights=torch.tensor(micro_batch.ce_normalization_weights, dtype=torch.float).unsqueeze(0)
+            if micro_batch.ce_normalization_weights is not None
+            else None,
+            ref_kl_normalization_weights=torch.tensor(
+                micro_batch.ref_kl_normalization_weights, dtype=torch.float
+            ).unsqueeze(0)
+            if micro_batch.ref_kl_normalization_weights is not None
             else None,
             run_id=micro_batch.run_id,
             run_step=micro_batch.run_step,

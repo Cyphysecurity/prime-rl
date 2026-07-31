@@ -172,6 +172,11 @@ def _export_columns(
         "rl_weights": _optional_tensor_to_floats(micro_batch.get("rl_weights"), seq_len),
         "ce_weights": _optional_tensor_to_floats(micro_batch.get("ce_weights"), seq_len),
         "ref_kl_weights": _optional_tensor_to_floats(micro_batch.get("ref_kl_weights"), seq_len),
+        "rl_normalization_weights": _optional_tensor_to_floats(micro_batch.get("rl_normalization_weights"), seq_len),
+        "ce_normalization_weights": _optional_tensor_to_floats(micro_batch.get("ce_normalization_weights"), seq_len),
+        "ref_kl_normalization_weights": _optional_tensor_to_floats(
+            micro_batch.get("ref_kl_normalization_weights"), seq_len
+        ),
         "env_names": list(micro_batch["env_names"]),
     }
 

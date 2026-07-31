@@ -29,6 +29,8 @@ def mk(
     is_trainable: bool = True,
     is_filtered: bool = False,
     filter_results: dict | None = None,
+    advantages: list[float] | None = None,
+    task_idx: int = 0,
     setup: float = 0.0,
     generation: float = 0.0,
     generation_model: float = 0.0,
@@ -57,6 +59,8 @@ def mk(
         is_trainable=is_trainable,
         is_filtered=is_filtered,
         filter_results=filter_results or {},
+        advantages=advantages,
+        task=SimpleNamespace(data=SimpleNamespace(idx=task_idx)),
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
             generation=SimpleNamespace(
@@ -177,6 +181,41 @@ def test_train_only_metrics_absent_from_eval():
     assert out["train/agg/all/filters/gibberish/mean"] == 0.5
     eval_out = EvalRollouts(rollouts).metrics.to_wandb(prefix="eval/x", subset="all")
     assert not any("is_trainable" in k or "is_filtered" in k or "/filters/" in k for k in eval_out)
+
+
+def test_zero_advantage_group_metrics_and_task_diagnostics():
+    rollouts = [
+        mk(reward=0.0, group_id="zero", task_idx=7, advantages=[1e-10, -1e-10]),
+        mk(reward=0.0, group_id="zero", task_idx=7, advantages=[0.0, 0.0]),
+        mk(reward=2.0, group_id="constant", task_idx=8, advantages=[0.0]),
+        mk(reward=2.0, group_id="constant", task_idx=8, advantages=[0.0]),
+        mk(reward=1.0, group_id="collapse", task_idx=11, advantages=[0.0]),
+        mk(reward=0.0, group_id="collapse", task_idx=11, advantages=[0.0]),
+        mk(reward=1.0, group_id="mixed", task_idx=9, advantages=[0.5]),
+        mk(reward=0.0, group_id="mixed", task_idx=9, advantages=[-0.5]),
+        mk(reward=1.0, env_name="other", group_id="zero", task_idx=7, advantages=[0.5]),
+        mk(reward=0.0, env_name="other", group_id="zero", task_idx=7, advantages=[-0.5]),
+        mk(reward=0.0, group_id="opd", task_idx=10, advantages=None),
+    ]
+    metrics = TrainRollouts(rollouts).metrics
+    diagnostics = metrics.zero_advantage_group_diagnostics()
+    assert diagnostics == [
+        {"env_name": "env", "task_idx": 7, "group_id": "zero", "reason": "all_zero_reward"},
+        {
+            "env_name": "env",
+            "task_idx": 8,
+            "group_id": "constant",
+            "reason": "constant_nonzero_reward",
+        },
+        {"env_name": "env", "task_idx": 11, "group_id": "collapse", "reason": "credit_collapse"},
+    ]
+    out = metrics.to_wandb(prefix="train/agg", subset="all")
+    assert out["train/agg/all/zero_advantage_groups/count"] == 3
+    assert out["train/agg/all/zero_advantage_groups/scored_count"] == 5
+    assert out["train/agg/all/zero_advantage_groups/rate"] == pytest.approx(3 / 5)
+    assert out["train/agg/all/zero_advantage_groups/reason/all_zero_reward/count"] == 1
+    assert out["train/agg/all/zero_advantage_groups/reason/constant_nonzero_reward/count"] == 1
+    assert out["train/agg/all/zero_advantage_groups/reason/credit_collapse/count"] == 1
 
 
 def test_eval_avg_at_k_and_pass_k():

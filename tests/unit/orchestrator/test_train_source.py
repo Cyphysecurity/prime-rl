@@ -1,4 +1,5 @@
 import itertools
+import json
 from collections import Counter
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ def _env(
     ratio: float = 1.0,
     group_size: int = 8,
     shuffle_tasks: bool = True,
+    adaptive_task_sampling=None,
 ):
     tasks = (
         (vf.Task(vf.TaskData(idx=idx, prompt=f"task {idx}")) for idx in itertools.count())
@@ -30,6 +32,7 @@ def _env(
             ratio=ratio,
             group_size=group_size,
             shuffle_tasks=shuffle_tasks,
+            adaptive_task_sampling=adaptive_task_sampling,
         ),
     )
 
@@ -45,8 +48,40 @@ def _v1_env(name: str, task_indices: list[int]):
             ratio=1.0,
             group_size=8,
             shuffle_tasks=True,
+            adaptive_task_sampling=None,
         ),
     )
+
+
+def _adaptive_config(metadata_path, *, uniform_floor: float = 0.0):
+    return SimpleNamespace(
+        metadata_path=metadata_path,
+        uniform_floor=uniform_floor,
+        min_samples_per_task=1,
+        reward_variance_weight=0.45,
+        nonzero_rate_weight=0.30,
+        approval_rate_weight=0.15,
+        staleness_weight=0.10,
+    )
+
+
+def _metadata_file(tmp_path, count: int):
+    path = tmp_path / "task_metadata.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "task_idx": idx,
+                    "task_id": f"app-task-{idx}",
+                    "app": "app",
+                    "difficulty": "medium",
+                }
+            )
+            for idx in range(count)
+        )
+        + "\n"
+    )
+    return path
 
 
 def _take(source: TrainSource, count: int) -> list[dict]:
@@ -152,3 +187,125 @@ def test_infinite_task_cursor_survives_resume():
     restored.load_state_dict(source.state_dict())
 
     assert [example["task_idx"] for example in _take(restored, 3)] == [3, 4, 5]
+
+
+def test_adaptive_sampling_covers_every_task_before_repeating(tmp_path):
+    metadata_path = _metadata_file(tmp_path, 12)
+    source = TrainSource(
+        [
+            _env(
+                "nova",
+                12,
+                shuffle_tasks=False,
+                adaptive_task_sampling=_adaptive_config(metadata_path),
+            )
+        ],
+        seed=42,
+    )
+
+    first_pass = [example["task_idx"] for example in _take(source, 12)]
+
+    assert sorted(first_pass) == list(range(12))
+    assert source.exposure_metrics()["task_sampling/nova/sampled/min_per_task"] == 1
+    assert source.exposure_metrics()["task_sampling/nova/sampled/max_per_task"] == 1
+
+
+def test_adaptive_feedback_prioritizes_an_informative_task(tmp_path):
+    metadata_path = _metadata_file(tmp_path, 4)
+    source = TrainSource(
+        [
+            _env(
+                "nova",
+                4,
+                shuffle_tasks=False,
+                adaptive_task_sampling=_adaptive_config(metadata_path),
+            )
+        ],
+        seed=7,
+    )
+    _take(source, 4)
+    source.observe_group(
+        "nova",
+        0,
+        rewards=[0.0, 4.0],
+        approval_rate=0.5,
+        admitted=True,
+        trainable=True,
+    )
+    for task_idx in (1, 2, 3):
+        source.observe_group(
+            "nova",
+            task_idx,
+            rewards=[0.0, 0.0],
+            approval_rate=0.0,
+            admitted=False,
+            trainable=False,
+        )
+
+    counts = Counter(example["task_idx"] for example in _take(source, 200))
+
+    assert counts[0] > max(counts[1], counts[2], counts[3])
+
+
+def test_adaptive_state_round_trip_restores_feedback_and_next_draw(tmp_path):
+    metadata_path = _metadata_file(tmp_path, 6)
+    config = _adaptive_config(metadata_path, uniform_floor=0.2)
+    envs = [_env("nova", 6, adaptive_task_sampling=config)]
+    source = TrainSource(envs, seed=42)
+    _take(source, 8)
+    source.observe_group(
+        "nova",
+        3,
+        rewards=[0.0, 2.0],
+        approval_rate=0.5,
+        admitted=True,
+        trainable=True,
+    )
+    state = source.state_dict()
+    expected = [example["task_idx"] for example in _take(source, 50)]
+
+    restored = TrainSource(
+        [_env("nova", 6, adaptive_task_sampling=_adaptive_config(metadata_path, uniform_floor=0.2))],
+        seed=999,
+    )
+    restored.load_state_dict(state)
+
+    assert [example["task_idx"] for example in _take(restored, 50)] == expected
+    assert restored.exposure_metrics() == source.exposure_metrics()
+
+
+def test_adaptive_exposure_tracks_sampled_admitted_and_trainable_separately(tmp_path):
+    metadata_path = _metadata_file(tmp_path, 2)
+    source = TrainSource(
+        [_env("nova", 2, adaptive_task_sampling=_adaptive_config(metadata_path))],
+        seed=42,
+    )
+    selected = _take(source, 1)[0]["task_idx"]
+    source.observe_group(
+        "nova",
+        selected,
+        rewards=[0.0, 1.0],
+        approval_rate=0.5,
+        admitted=True,
+        trainable=False,
+    )
+
+    metrics = source.exposure_metrics()
+    assert metrics["task_sampling/nova/sampled/groups"] == 1
+    assert metrics["task_sampling/nova/admitted/groups"] == 1
+    assert metrics["task_sampling/nova/trainable/groups"] == 0
+
+
+def test_legacy_adaptive_sampling_requires_exact_metadata(tmp_path):
+    with pytest.raises(ValueError, match="metadata_path"):
+        TrainSource(
+            [_env("nova", 2, adaptive_task_sampling=_adaptive_config(None))],
+            seed=42,
+        )
+
+    metadata_path = _metadata_file(tmp_path, 1)
+    with pytest.raises(ValueError, match="does not match"):
+        TrainSource(
+            [_env("nova", 2, adaptive_task_sampling=_adaptive_config(metadata_path))],
+            seed=42,
+        )

@@ -51,8 +51,8 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
 
     # Per-token component weight streams (full prompt+completion length),
     # stamped by the orchestrator from the env's algorithm. The training loss
-    # is a sum of three components, each normalized by its own global token
-    # count: rl (importance-weighted PG + KL), ce (masked NLL), and ref_kl
+    # is a sum of three components, each normalized by its own global member
+    # mass: rl (importance-weighted PG + KL), ce (masked NLL), and ref_kl
     # (reverse KL to a reference model as the PG signal). A weight scales that
     # component's per-token loss; 0.0 leaves the token out of the component
     # (mask and denominator). ``None`` means absent: no ce/ref_kl component,
@@ -67,6 +67,20 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     # scalar algorithms. ``None`` means no rl credit assigned — legal only for
     # samples without live rl member tokens (the trainer raises otherwise).
     advantages: list[float] | None = None
+
+    # Optional component-specific normalization streams. A non-zero member
+    # token is multiplied by this value and the component is divided by the
+    # global sum of the same stream. The orchestrator uses reciprocal
+    # per-rollout member counts here for rollout-normalized loss. ``None``
+    # preserves token averaging (implicit 1.0 on component members).
+    rl_normalization_weights: list[float] | None = None
+    ce_normalization_weights: list[float] | None = None
+    ref_kl_normalization_weights: list[float] | None = None
+
+    # Shared by every sample from one rollout when rollout normalization is
+    # active. The packer uses it to restore one unit of component mass after
+    # sequence truncation.
+    loss_normalization_id: str | None = None
 
 
 class TrainingBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
@@ -109,3 +123,8 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     # Packer-derived metadata used for run-local token exports.
     run_id: str | None = None
     run_step: int | None = None
+
+    # See TrainingSample normalization streams.
+    rl_normalization_weights: list[float] | None = None
+    ce_normalization_weights: list[float] | None = None
+    ref_kl_normalization_weights: list[float] | None = None

@@ -8,7 +8,7 @@ from verifiers.v1.graph import MessageNode
 from verifiers.v1.types import AssistantMessage, ToolMessage, UserMessage
 
 from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
-from prime_rl.orchestrator.algo import EchoAlgorithm, stamp_advantages, stamp_loss_routing
+from prime_rl.orchestrator.algo import EchoAlgorithm, stamp_advantages, stamp_loss_normalization, stamp_loss_routing
 from prime_rl.orchestrator.trajectories import trace_to_samples
 from prime_rl.orchestrator.types import Rollout
 from prime_rl.transport.types import TrainingSample
@@ -88,6 +88,31 @@ def test_rl_loss_type_incompatible_with_frozen_sampling():
         _build(type="grpo", sampling={"source": FROZEN})
 
 
+def test_loss_weight_must_be_positive_and_finite():
+    assert _build(type="opd", teacher=FROZEN, loss_weight=0.05).loss_weight == 0.05
+    for invalid in (0.0, -1.0, float("inf")):
+        with pytest.raises(ValueError, match="loss_weight"):
+            _build(type="opd", teacher=FROZEN, loss_weight=invalid)
+
+
+def test_loss_normalization_is_default_off():
+    assert _build(type="grpo").loss_normalization == "token"
+    assert _build(type="grpo", loss_normalization="rollout").loss_normalization == "rollout"
+
+
+def test_grpo_reference_anchor_requires_explicit_teacher_and_weight():
+    anchored = _build(
+        type="grpo",
+        reference_anchor={"teacher": FROZEN, "weight": 0.05},
+    )
+    assert anchored.reference_anchor.teacher.name == "org/ref-model"
+    assert anchored.reference_anchor.weight == 0.05
+    with pytest.raises(ValueError, match="Field required"):
+        _build(type="grpo", reference_anchor={"teacher": FROZEN})
+    with pytest.raises(ValueError, match="reference_anchor.weight"):
+        _build(type="grpo", reference_anchor={"teacher": FROZEN, "weight": 0.0})
+
+
 # --------------------------------------------------------------------------
 # Routing / advantage stamping over the FLAT TrainingSample data model.
 #
@@ -147,6 +172,20 @@ def test_stamp_loss_routing_keeps_algorithm_written_ce_stream():
     assert sample.ref_kl_weights is None
 
 
+@pytest.mark.parametrize(
+    ("loss_type", "expected_stream"),
+    [
+        ("rl", "rl_weights"),
+        ("ce", "ce_weights"),
+        ("ref_kl", "ref_kl_weights"),
+    ],
+)
+def test_stamp_loss_routing_scales_action_component(loss_type, expected_stream):
+    sample = _make_sample()
+    stamp_loss_routing(sample, loss_type, loss_weight=0.05)
+    assert getattr(sample, expected_stream) == [0.0, 0.0, 0.05, 0.05, 0.0, 0.05]
+
+
 def test_stamp_loss_routing_merges_action_weights_into_ce_stream():
     # A ce-action algorithm that also weighted observation tokens: action
     # tokens merge into the existing stream instead of replacing it.
@@ -155,6 +194,25 @@ def test_stamp_loss_routing_merges_action_weights_into_ce_stream():
     assert sample.rl_weights == [0.0] * 6
     assert sample.ce_weights == [0.0, 0.0, 1.0, 1.0, 0.1, 1.0]
     assert sample.ref_kl_weights is None
+
+
+def test_rollout_loss_normalization_spans_all_branches_and_components():
+    first = _make_sample(ce_weights=[0.0, 0.0, 0.0, 0.0, 0.1, 0.0])
+    second = _make_sample(ce_weights=[1.0, 0.0, 0.0, 0.0, 0.2, 0.0])
+    first.ref_kl_weights = [0.0, 0.0, 0.05, 0.05, 0.0, 0.05]
+    second.ref_kl_weights = [0.0, 0.0, 0.05, 0.0, 0.0, 0.0]
+    rollout = _make_rollout([first, second])
+
+    stamp_loss_normalization(rollout)
+
+    assert first.loss_normalization_id is not None
+    assert second.loss_normalization_id == first.loss_normalization_id
+    assert first.rl_normalization_weights == [0.0, 0.0, 1 / 6, 1 / 6, 0.0, 1 / 6]
+    assert second.rl_normalization_weights == [0.0, 0.0, 1 / 6, 1 / 6, 0.0, 1 / 6]
+    assert first.ce_normalization_weights == [0.0, 0.0, 0.0, 0.0, 1 / 3, 0.0]
+    assert second.ce_normalization_weights == [1 / 3, 0.0, 0.0, 0.0, 1 / 3, 0.0]
+    assert first.ref_kl_normalization_weights == [0.0, 0.0, 0.25, 0.25, 0.0, 0.25]
+    assert second.ref_kl_normalization_weights == [0.0, 0.0, 0.25, 0.0, 0.0, 0.0]
 
 
 def _make_rollout(

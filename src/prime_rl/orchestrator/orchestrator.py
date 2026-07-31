@@ -435,6 +435,7 @@ class Orchestrator:
             token_batch_size=config.token_batch_size,
             pre_filters=pre_filters,
             post_filters=post_filters,
+            group_observer=self.train_source.observe_group,
         )
         self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
         self.watcher = WeightWatcher(
@@ -704,6 +705,12 @@ class Orchestrator:
             metrics |= pool.metrics.to_wandb(prefix="train/agg", subset=subset)
             for env_name, env_pool in pool.by_env().items():
                 metrics |= env_pool.metrics.to_wandb(prefix=f"train/{env_name}", subset=subset)
+        for diagnostic in batch.rollouts.metrics.zero_advantage_group_diagnostics():
+            get_logger().info(
+                "Zero-advantage group | "
+                f"env={diagnostic['env_name']} task_idx={diagnostic['task_idx']} "
+                f"group_id={diagnostic['group_id']} reason={diagnostic['reason']}"
+            )
 
         # Progress / timing / env-share / pre-filter accounting (assembled here, not in the metrics
         # objects). ``num_tokens`` is over the shipment window; the input/output breakdown is over
@@ -746,6 +753,7 @@ class Orchestrator:
         metrics["batch/zero_advantage_token_rate"] = (
             zero_advantage_tokens / rl_advantage_tokens if rl_advantage_tokens else 0.0
         )
+        metrics |= self.train_source.exposure_metrics()
         for env_name, env_pool in batch.rollouts.by_env().items():
             metrics[f"batch/{env_name}"] = len(env_pool) / len(batch.rollouts)
         if self.train_sink.pre_filter_seen > 0:

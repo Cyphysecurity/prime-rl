@@ -74,6 +74,11 @@ def test_zero_advantage_group_does_not_consume_batch_slots() -> None:
         sampling_args={"temperature": 1.0},
         requires_group_scoring=False,
     )
+    observations = []
+
+    def observe(*args, **kwargs):
+        observations.append((args, kwargs))
+
     sink = TrainSink(
         config=None,
         tokenizer=None,
@@ -83,6 +88,7 @@ def test_zero_advantage_group_does_not_consume_batch_slots() -> None:
         token_batch_size=None,
         pre_filters=[],
         post_filters=[ZeroAdvantageFilter(name="zero_advantage", enforce=True)],
+        group_observer=observe,
     )
 
     dead_group_id = uuid.uuid4()
@@ -95,6 +101,17 @@ def test_zero_advantage_group_does_not_consume_batch_slots() -> None:
     assert sink.batch_progress() == (0, 2, "rollouts")
     assert all(r.is_filtered for r in dead)
     assert all(r.filter_results == {"zero_advantage": True} for r in dead)
+    assert observations == [
+        (
+            ("test", 0),
+            {
+                "rewards": [1.0, 1.0],
+                "approval_rate": None,
+                "admitted": False,
+                "trainable": False,
+            },
+        )
+    ]
 
     live_group_id = uuid.uuid4()
     live = [
@@ -110,6 +127,8 @@ def test_zero_advantage_group_does_not_consume_batch_slots() -> None:
     assert all(not r.is_filtered and r.is_trainable for r in live)
     assert all(r.filter_results == {"zero_advantage": False} for r in live)
     assert sink.batch_progress() == (0, 2, "rollouts")
+    assert observations[-1][1]["admitted"] is True
+    assert observations[-1][1]["trainable"] is True
 
 
 def test_censored_rollouts_are_removed_before_grpo_baseline() -> None:
@@ -234,3 +253,50 @@ def test_auxiliary_episode_trace_is_observed_but_not_scored_or_shipped() -> None
     assert len(batch.samples) == 1
     assert auxiliary.samples == []
     assert auxiliary.advantages is None
+
+
+def test_group_observer_receives_outcome_and_separate_admission_flags() -> None:
+    env = SimpleNamespace(
+        config=SimpleNamespace(group_size=2),
+        algorithm=_GroupRelativeAlgorithm(),
+        sampling_args={"temperature": 1.0},
+        requires_group_scoring=False,
+    )
+    observations = []
+
+    def observe(*args, **kwargs):
+        observations.append((args, kwargs))
+
+    sink = TrainSink(
+        config=None,
+        tokenizer=None,
+        train_envs=_TrainEnvs(env),
+        mm_token_type_ids_mapping=None,
+        batch_size=2,
+        token_batch_size=None,
+        pre_filters=[],
+        post_filters=[],
+        group_observer=observe,
+    )
+    group_id = uuid.uuid4()
+    rollouts = [
+        _rollout(reward=0.0, group_id=group_id, task_idx=9),
+        _rollout(reward=2.0, group_id=group_id, task_idx=9),
+    ]
+    rollouts[0].metrics["approved"] = 0.0
+    rollouts[1].metrics["approved"] = 1.0
+
+    assert asyncio.run(sink.add([rollouts[0]])) is None
+    assert asyncio.run(sink.add([rollouts[1]])) is not None
+
+    assert observations == [
+        (
+            ("test", 9),
+            {
+                "rewards": [0.0, 2.0],
+                "approval_rate": 0.5,
+                "admitted": True,
+                "trainable": True,
+            },
+        )
+    ]
