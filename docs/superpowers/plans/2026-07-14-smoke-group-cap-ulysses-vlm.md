@@ -578,7 +578,7 @@ PY
 # conversion but avoids BasePacker because the failed run already packed these files.
 CUDA_HOME=/data/aarav/conda_envs/cudatc \
 PATH=/data/aarav/conda_envs/cudatc/bin:/home/aarav/prime-rl/.venv/bin:$PATH \
-NVCC_PREPEND_FLAGS="--ccbin /data/aarav/conda_envs/cudatc/bin/x86_64-conda-linux-gnu-g++" \
+NVCC_PREPEND_FLAGS="-ccbin /data/aarav/conda_envs/cudatc/bin/x86_64-conda-linux-gnu-g++" \
 CUDA_VISIBLE_DEVICES=4,5,6,7 \
 HF_HOME=/data/aarav/hf HF_HUB_OFFLINE=1 WANDB_MODE=disabled \
 $UV run --no-sync torchrun \
