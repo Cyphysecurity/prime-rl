@@ -30,17 +30,31 @@ class _RolloutPool(list):
         return {}
 
 
-def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_path):
+@pytest.mark.parametrize(
+    ("step", "max_steps", "should_drain"),
+    [
+        (1, 1, True),
+        (1, 2, False),
+        (9, 10, False),
+        (10, 10, True),
+        (19, 20, False),
+        (20, 20, True),
+        (50, 51, False),
+        (51, 51, True),
+        (1, None, False),
+    ],
+)
+def test_drain_starts_after_shipping_the_last_allowed_batch(tmp_path, step, max_steps, should_drain):
     async def run() -> None:
         orchestrator = Orchestrator.__new__(Orchestrator)
         orchestrator.config = SimpleNamespace(
-            max_steps=1,
+            max_steps=max_steps,
             output_dir=tmp_path,
             training_mode="rl",
             bench=True,
         )
         orchestrator.progress = SimpleNamespace(
-            step=1,
+            step=step,
             total_tokens=0,
             total_samples=0,
             total_problems=0,
@@ -71,6 +85,7 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
             pre_filter_dropped_by_name={},
             reset_pre_filter_stats=MagicMock(),
         )
+        orchestrator.train_source = SimpleNamespace(exposure_metrics=MagicMock(return_value={}))
         orchestrator.maybe_save_ckpt = AsyncMock(return_value=0.0)
         orchestrator.update_dispatch_gate = MagicMock()
         orchestrator.log_train_batch = MagicMock()
@@ -110,11 +125,16 @@ def test_last_allowed_batch_enters_drain_without_waiting_for_another_batch(tmp_p
         ):
             await orchestrator.finalize_train_batch(batch)
 
-        assert orchestrator.progress.step == 2
-        assert orchestrator.draining is True
+        assert orchestrator.progress.step == step + 1
+        assert orchestrator.sender.send.await_args.args[0].step == step
+        assert orchestrator.draining is should_drain
         orchestrator.dispatcher.on_train_batch_shipped.assert_called_once_with()
-        orchestrator.dispatcher.disable_train_scheduling.assert_called_once_with()
-        orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
+        if should_drain:
+            orchestrator.dispatcher.disable_train_scheduling.assert_called_once_with()
+            orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_awaited_once_with()
+        else:
+            orchestrator.dispatcher.disable_train_scheduling.assert_not_called()
+            orchestrator.dispatcher.cancel_inflight_train_rollouts.assert_not_awaited()
         logged_metrics = orchestrator.monitor.log.call_args.args[0]
         assert logged_metrics["batch/rl_advantage_tokens"] == 3.0
         assert logged_metrics["batch/zero_advantage_tokens"] == 1.0

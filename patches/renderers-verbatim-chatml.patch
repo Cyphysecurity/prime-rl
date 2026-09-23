@@ -1,0 +1,392 @@
+diff --git a/README.md b/README.md
+index 383c77a..decf1ec 100644
+--- a/README.md
++++ b/README.md
+@@ -76,6 +76,20 @@ r = create_renderer(tok)                # AutoRendererConfig is the implicit def
+ 
+ Auto-detect matches `tokenizer.name_or_path` against `MODEL_RENDERER_MAP` by **exact match**. Prefix matching is intentionally off — same architecture can ship different chat templates (base vs instruct, fine-tune renames). Fine-tunes must pass an explicit typed config (e.g. `Qwen3RendererConfig()`). Unknown text-only names fall back to `DefaultRenderer`, unless `AutoRendererConfig(thinking_retention=...)` was set; the default renderer cannot implement that bridge policy.
+ 
++For text-only checkpoints shipping `VERBATIM_CHATML_TEMPLATE`, select
++`VerbatimChatMLRendererConfig()` (`name="chatml-verbatim"`). This renderer preserves
++flat `role`/`content` messages and provides sampled/content attribution for SFT:
++assistant bodies and their closing `<|im_end|>` are sampled; role headers and
++inter-turn newlines are not. It validates the exact template instead of assuming
++that a model architecture identifies the template. A body that merges into its
++role header at the token boundary is rejected because loss ownership is ambiguous.
++
++`chatml-verbatim` does not serialize tool schemas, structured `tool_calls`, separate
++`reasoning_content`, or multimodal input. Those fields fail explicitly. Inline
++reasoning/tool-call strings remain literal content; parsing returns flat content,
++not executable tool calls. It adds no thinking prefix and has no incremental
++bridge. Select serving parsers separately and verify prompt-token parity.
++
+ ### Pools
+ 
+ ```python
+diff --git a/renderers/__init__.py b/renderers/__init__.py
+index 5baf242..89e374e 100644
+--- a/renderers/__init__.py
++++ b/renderers/__init__.py
+@@ -66,6 +66,7 @@ from renderers.configs import (
+     Qwen3RendererConfig,
+     Qwen3VLRendererConfig,
+     RendererConfig,
++    VerbatimChatMLRendererConfig,
+ )
+ 
+ # Concrete renderer classes are lazy-loaded so that consumers needing
+@@ -83,6 +84,7 @@ _LAZY_RENDERERS: dict[str, str] = {
+     "DeepSeekR1Renderer": "renderers.deepseek_r1",
+     "DeepSeekV3Renderer": "renderers.deepseek_v3",
+     "DefaultRenderer": "renderers.default",
++    "VerbatimChatMLRenderer": "renderers.verbatim_chatml",
+     "GLM45Renderer": "renderers.glm45",
+     "GLM51Renderer": "renderers.glm5",
+     "GLM5Renderer": "renderers.glm5",
+@@ -130,6 +132,8 @@ __all__ = [
+     "DeepSeekV3RendererConfig",
+     "DefaultRenderer",
+     "DefaultRendererConfig",
++    "VerbatimChatMLRenderer",
++    "VerbatimChatMLRendererConfig",
+     "GLM45Renderer",
+     "GLM45RendererConfig",
+     "GLM51Renderer",
+diff --git a/renderers/base.py b/renderers/base.py
+index 304d6cc..a2cf7fb 100644
+--- a/renderers/base.py
++++ b/renderers/base.py
+@@ -1309,6 +1309,7 @@ def _populate_registry():
+     from renderers.deepseek_r1 import DeepSeekR1Renderer
+     from renderers.deepseek_v3 import DeepSeekV3Renderer
+     from renderers.default import DefaultRenderer
++    from renderers.verbatim_chatml import VerbatimChatMLRenderer
+     from renderers.glm5 import GLM5Renderer, GLM51Renderer
+     from renderers.glm45 import GLM45Renderer
+     from renderers.gpt_oss import GptOssRenderer
+@@ -1328,6 +1329,7 @@ def _populate_registry():
+     RENDERER_REGISTRY.update(
+         {
+             "default": DefaultRenderer,
++            "chatml-verbatim": VerbatimChatMLRenderer,
+             "qwen3": Qwen3Renderer,
+             "prime-qwen3": PrimeQwen3Renderer,
+             "qwen3-vl": Qwen3VLRenderer,
+diff --git a/renderers/configs.py b/renderers/configs.py
+index 08ce02a..8d01b0f 100644
+--- a/renderers/configs.py
++++ b/renderers/configs.py
+@@ -178,6 +178,18 @@ class DefaultRendererConfig(BaseRendererConfig):
+         return self
+ 
+ 
++class VerbatimChatMLRendererConfig(BaseRendererConfig):
++    """Text-only role/content ChatML with no thinking or tool serialization."""
++
++    name: Literal["chatml-verbatim"] = "chatml-verbatim"
++
++    @model_validator(mode="after")
++    def _validate_retention(self):
++        if self.thinking_retention not in (None, "all"):
++            raise ValueError("chatml-verbatim retains message content verbatim; thinking_retention must be 'all'.")
++        return self
++
++
+ class Qwen3RendererConfig(BaseRendererConfig):
+     """Qwen3 (text-only) renderer config."""
+ 
+@@ -662,6 +674,7 @@ RendererConfig = Annotated[
+     Union[
+         AutoRendererConfig,
+         DefaultRendererConfig,
++        VerbatimChatMLRendererConfig,
+         Qwen3RendererConfig,
+         PrimeQwen3RendererConfig,
+         Qwen35RendererConfig,
+@@ -702,6 +715,7 @@ that renderer supports. Bogus combinations (e.g. ``add_vision_id`` under
+ _CONFIG_BY_NAME: dict[str, type[BaseRendererConfig]] = {
+     "auto": AutoRendererConfig,
+     "default": DefaultRendererConfig,
++    "chatml-verbatim": VerbatimChatMLRendererConfig,
+     "qwen3": Qwen3RendererConfig,
+     "prime-qwen3": PrimeQwen3RendererConfig,
+     "qwen3.5": Qwen35RendererConfig,
+diff --git a/renderers/verbatim_chatml.py b/renderers/verbatim_chatml.py
+new file mode 100644
+index 0000000..056246a
+--- /dev/null
++++ b/renderers/verbatim_chatml.py
+@@ -0,0 +1,123 @@
++"""Typed attribution for the explicit, text-only verbatim ChatML template."""
++
++from __future__ import annotations
++
++from renderers.base import Message, ParsedResponse, RenderedTokens, ToolSpec
++from renderers.configs import VerbatimChatMLRendererConfig
++
++VERBATIM_CHATML_TEMPLATE = (
++    "{%- for message in messages %}"
++    "{{- '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n' }}"
++    "{%- endfor %}"
++    "{%- if add_generation_prompt %}"
++    "{{- '<|im_start|>assistant\\n' }}"
++    "{%- endif %}"
++)
++
++
++class VerbatimChatMLRenderer:
++    """Preserve flat message content and attribute assistant bodies and stops.
++
++    Select explicitly for a checkpoint shipping VERBATIM_CHATML_TEMPLATE.
++    Structured reasoning/tools and multimodal fields are rejected, not discarded.
++    Literal protocol text inside content is preserved and not interpreted.
++    """
++
++    supports_tools = False
++    effective_thinking_retention = "all"
++
++    def __init__(self, tokenizer, config: VerbatimChatMLRendererConfig | None = None):
++        self._tokenizer = tokenizer
++        self.config = config or VerbatimChatMLRendererConfig()
++        self._validate_template()
++        self._im_start = self._single_token("<|im_start|>")
++        self._im_end = self._single_token("<|im_end|>")
++
++    def _validate_template(self) -> None:
++        if self._tokenizer.chat_template != VERBATIM_CHATML_TEMPLATE:
++            raise ValueError(
++                "chatml-verbatim requires the exact VERBATIM_CHATML_TEMPLATE; checkpoint template differs."
++            )
++
++    def _single_token(self, text: str) -> int:
++        ids = self._encode(text)
++        if len(ids) != 1 or self._tokenizer.decode(ids, skip_special_tokens=False) != text:
++            raise ValueError(f"chatml-verbatim requires a distinct special token for {text!r}.")
++        return ids[0]
++
++    def _encode(self, text: str) -> list[int]:
++        return list(self._tokenizer.encode(text, add_special_tokens=False))
++
++    def render(
++        self,
++        messages: list[Message],
++        *,
++        tools: list[ToolSpec] | None = None,
++        add_generation_prompt: bool = False,
++    ) -> RenderedTokens:
++        self._validate_template()
++        if tools:
++            raise ValueError("chatml-verbatim does not serialize tool schemas; use literal protocol text in content.")
++        if not messages:
++            raise ValueError("No messages provided.")
++        ids: list[int] = []
++        owners: list[int] = []
++        sampled: list[bool] = []
++        content_mask: list[bool] = []
++        roles: list[str] = []
++
++        def emit(tokens: list[int], owner: int, *, body: bool = False, model_owned: bool = False) -> None:
++            ids.extend(tokens)
++            owners.extend([owner] * len(tokens))
++            sampled.extend([model_owned] * len(tokens))
++            content_mask.extend([body] * len(tokens))
++
++        for index, message in enumerate(messages):
++            role = message.get("role")
++            content = message.get("content")
++            if role not in {"system", "user", "assistant", "tool"} or not isinstance(content, str):
++                raise ValueError(
++                    "chatml-verbatim requires text content and an explicit system/user/assistant/tool role."
++                )
++            extra = {key for key, value in message.items() if key not in {"role", "content"} and value is not None}
++            if extra:
++                raise ValueError(f"chatml-verbatim cannot serialize message fields {sorted(extra)}.")
++            roles.append(role)
++            header = self._encode(role + "\n")
++            joined = self._encode(role + "\n" + content)
++            # A body-leading newline can merge with the header newline. Such a
++            # token cannot be both an unchanged prompt token and a sampled body.
++            if joined[: len(header)] != header:
++                raise ValueError("chatml-verbatim message body is not a token-prefix extension of its role header.")
++            emit([self._im_start], index)
++            emit(header, index)
++            emit(joined[len(header) :], index, body=True, model_owned=role == "assistant")
++            emit([self._im_end], index, model_owned=role == "assistant")
++            emit(self._encode("\n"), index)
++
++        if add_generation_prompt:
++            emit([self._im_start], -1)
++            emit(self._encode("assistant\n"), -1)
++        return RenderedTokens(
++            token_ids=ids,
++            message_indices=owners,
++            message_roles=roles,
++            message_tool_names=[None] * len(messages),
++            sampled_mask=sampled,
++            is_content=content_mask,
++        )
++
++    def render_ids(self, messages: list[Message], *, tools=None, add_generation_prompt=False) -> list[int]:
++        return self.render(messages, tools=tools, add_generation_prompt=add_generation_prompt).token_ids
++
++    def parse_response(self, token_ids: list[int], *, tools=None) -> ParsedResponse:
++        if tools:
++            raise ValueError("chatml-verbatim does not parse structured tool calls.")
++        end = token_ids.index(self._im_end) if self._im_end in token_ids else len(token_ids)
++        return ParsedResponse(content=self._tokenizer.decode(token_ids[:end], skip_special_tokens=False))
++
++    def get_stop_token_ids(self) -> list[int]:
++        return [self._im_end]
++
++    def bridge_to_next_turn(self, *args, **kwargs) -> None:
++        return None
+diff --git a/tests/test_verbatim_chatml.py b/tests/test_verbatim_chatml.py
+new file mode 100644
+index 0000000..05ebe03
+--- /dev/null
++++ b/tests/test_verbatim_chatml.py
+@@ -0,0 +1,144 @@
++"""Flat ChatML token identity and loss attribution; no network or model calls."""
++
++import pytest
++from pydantic import ValidationError
++from renderers import VerbatimChatMLRendererConfig, build_training_sample, config_from_name, create_renderer
++from renderers.verbatim_chatml import VERBATIM_CHATML_TEMPLATE
++from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
++from transformers import PreTrainedTokenizerFast
++
++
++@pytest.fixture
++def flat_tokenizer():
++    backend = Tokenizer(models.BPE(unk_token="[UNK]"))
++    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
++    backend.decoder = decoders.ByteLevel()
++    backend.train_from_iterator(
++        ["system\nReview. user\nRequest. assistant\nAnswer. tool\nResult.", "assistant\n\nLeading newline"] * 8,
++        trainers.BpeTrainer(
++            vocab_size=500,
++            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
++            special_tokens=[
++                "[UNK]",
++                "<|im_start|>",
++                "<|im_end|>",
++                "<think>",
++                "</think>",
++                "<tool_call>",
++                "</tool_call>",
++            ],
++        ),
++    )
++    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", eos_token="<|im_end|>")
++    tokenizer.chat_template = VERBATIM_CHATML_TEMPLATE
++    return tokenizer
++
++
++@pytest.mark.parametrize("generation", [False, True])
++@pytest.mark.parametrize(
++    "body",
++    [
++        "<think>\nRecorded reasoning.\n</think>\nReply.",
++        "<think>\nRecorded reasoning.\n</think>\n\nReply.",
++        "<tool_call><function=approve_pr></function></tool_call>",
++        "Résumé, नमस्ते, 日本語 — 🙂",
++        "",
++    ],
++)
++def test_verbatim_tokens_match_the_checkpoint_template(flat_tokenizer, body, generation):
++    renderer = create_renderer(flat_tokenizer, config_from_name("chatml-verbatim"))
++    messages = [
++        {"role": "system", "content": "Review."},
++        {"role": "user", "content": "Request."},
++        {"role": "assistant", "content": "<think>Old reasoning.</think>\nOld reply."},
++        {"role": "user", "content": "Follow up."},
++        {"role": "assistant", "content": body},
++    ]
++    expected = list(
++        flat_tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, add_generation_prompt=generation)
++    )
++    rendered = renderer.render(messages, add_generation_prompt=generation)
++    assert rendered.token_ids == expected
++    assert len(rendered.sampled_mask) == len(rendered.is_content) == len(expected)
++    sampled = flat_tokenizer.decode(
++        [t for t, keep in zip(expected, rendered.sampled_mask) if keep], skip_special_tokens=False
++    )
++    assert sampled == messages[2]["content"] + "<|im_end|>" + body + "<|im_end|>"
++    for index, message in enumerate(messages):
++        actual_body = [
++            t
++            for t, owner, content in zip(expected, rendered.message_indices, rendered.is_content)
++            if owner == index and content
++        ]
++        assert flat_tokenizer.decode(actual_body, skip_special_tokens=False) == message["content"]
++    if generation:
++        start = next(i for i, owner in enumerate(rendered.message_indices) if owner == -1)
++        assert flat_tokenizer.decode(expected[start:], skip_special_tokens=False) == "<|im_start|>assistant\n"
++        assert not any(rendered.sampled_mask[start:])
++        assert not any(rendered.is_content[start:])
++    sample = build_training_sample(renderer, messages, ensure_final_stop=True)
++    assert sample.token_ids == renderer.render_ids(messages)
++    assert sample.token_ids[max(i for i, keep in enumerate(sample.loss_mask) if keep)] in renderer.get_stop_token_ids()
++
++
++def test_body_only_roles_do_not_train_headers_or_stops(flat_tokenizer):
++    renderer = create_renderer(flat_tokenizer, VerbatimChatMLRendererConfig())
++    messages = [{"role": "user", "content": "Request."}, {"role": "tool", "content": "Result."}]
++    sample = build_training_sample(renderer, messages, content_sft_roles={"user", "tool"})
++    trained = [token for token, keep in zip(sample.token_ids, sample.loss_mask) if keep]
++    assert flat_tokenizer.decode(trained, skip_special_tokens=False) == "Request.Result."
++
++
++def test_verbatim_parser_preserves_flat_reasoning_and_protocol_text(flat_tokenizer):
++    renderer = create_renderer(flat_tokenizer, VerbatimChatMLRendererConfig())
++    content = "<think>Review.</think>\n<tool_call><function=approve_pr></function></tool_call>"
++    tokens = flat_tokenizer.encode(content + "<|im_end|>\n", add_special_tokens=False)
++    parsed = renderer.parse_response(tokens)
++    assert parsed.content == content
++    assert parsed.reasoning_content is None
++    assert not parsed.tool_calls
++    assert renderer.supports_tools is False
++    assert renderer.bridge_to_next_turn([], [], []) is None
++
++
++@pytest.mark.parametrize(
++    "message",
++    [
++        {"role": "assistant", "content": "Reply.", "reasoning_content": "Reasoning outside content"},
++        {"role": "assistant", "content": "Reply.", "tool_calls": [{"name": "f"}]},
++        {"role": "user", "content": [{"type": "text", "text": "not flat"}]},
++        {"role": "user", "content": [{"type": "image_url", "image_url": "unread"}]},
++        {"role": "other", "content": "Unknown role"},
++    ],
++)
++def test_unsupported_fields_are_rejected_instead_of_silently_lost(flat_tokenizer, message):
++    renderer = create_renderer(flat_tokenizer, VerbatimChatMLRendererConfig())
++    with pytest.raises(ValueError):
++        renderer.render([message])
++
++
++def test_verbatim_template_and_config_are_explicit(flat_tokenizer):
++    renderer = create_renderer(flat_tokenizer, VerbatimChatMLRendererConfig())
++    with pytest.raises(ValueError, match="tool schemas"):
++        renderer.render([{"role": "user", "content": "x"}], tools=[{"name": "f"}])
++    with pytest.raises(ValidationError, match="enable_thinking"):
++        VerbatimChatMLRendererConfig(enable_thinking=True)
++    with pytest.raises(ValidationError, match="retains message content"):
++        VerbatimChatMLRendererConfig(thinking_retention="tool_cycle")
++    flat_tokenizer.chat_template = "Different template"
++    with pytest.raises(ValueError, match="checkpoint template differs"):
++        renderer.render([{"role": "user", "content": "x"}])
++    with pytest.raises(ValueError, match="checkpoint template differs"):
++        create_renderer(flat_tokenizer, VerbatimChatMLRendererConfig())
++
++
++def test_merged_header_body_token_cannot_receive_ambiguous_loss():
++    vocab = {"[UNK]": 0, "\n": 1, "\n\n": 2}
++    vocab.update({char: index + 3 for index, char in enumerate(sorted(set("assistant")))})
++    backend = Tokenizer(models.BPE(vocab=vocab, merges=[("\n", "\n")], unk_token="[UNK]"))
++    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
++    tokenizer.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
++    tokenizer.chat_template = VERBATIM_CHATML_TEMPLATE
++    renderer = create_renderer(tokenizer, VerbatimChatMLRendererConfig())
++    with pytest.raises(ValueError, match="token-prefix extension"):
++        renderer.render([{"role": "assistant", "content": "\nLeading newline"}])

@@ -65,6 +65,14 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `[[orchestrator.train.env]]` | Training environments. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Environments](configuration.md#environments-orchestratortrainenv). |
 | `[[orchestrator.eval.env]]` + `orchestrator.eval.interval` | Eval environments and cadence (default every 100 steps). |
 
+The enforcing `censored_rollout` pre-batch filter excludes unknown outcomes before
+computing group-relative advantages. In addition to framework truncation, it
+honors `Trace.info.training_censor.scoring_status = "censored"`,
+`Trace.info.infrastructure_censor.outcome_known = false`, and the bridge metric
+`censored_reward = 1`. These remain unknown even with a final-response marker or
+a resolved generation limit. Evaluation's effective view uses the same predicate;
+observed policy failures remain eligible zero-reward outcomes.
+
 **Monitoring:**
 
 | Knob | What it does |
@@ -127,6 +135,14 @@ Pulled from the console logs and mirrored to W&B.
 - `masked_advantage_{positive,negative}/mean` — fraction of DPPO-masked tokens, split by sign.
 - `optim/grad_norm` — spikes precede divergence; check the loss config or lower the LR.
 
+Built-in component losses exclude masked tokens before probability-ratio arithmetic
+and token weighting. Trust-region drops and zero learning signals contribute no
+policy-gradient term; their KL term remains active when enabled. Empty components
+retain a backward-capable zero loss. Nonfinite values on active tokens remain
+visible and require diagnosis; masking is not a repair for invalid model output.
+The CPU checks in `tests/unit/train/rl/test_loss_masks.py` verify the loss, analytic
+gradients, and microbatch normalization without model weights or CUDA.
+
 **Performance** (trainer + orchestrator step independently):
 
 | Source | Metric | Reading |
@@ -142,7 +158,7 @@ Pulled from the console logs and mirrored to W&B.
 
 Two accepted layouts:
 
-- **Prompt-completion**: a HF dataset with `prompt` and `completion` columns ([TRL format](https://huggingface.co/docs/trl/en/dataset_formats#prompt-completion)). The trainer masks out the prompt and computes loss only over the completion.
+- **Prompt-completion**: a HF dataset with `prompt` and `completion` columns ([TRL format](https://huggingface.co/docs/trl/en/dataset_formats#prompt-completion)). The trainer masks out the entire prompt, including assistant history, and applies the configured role masks only within the nonempty completion. Prompt tokens remain available as context. Sampled stop markers within the completion remain targets even when a renderer attributes them to the following message.
 - **Messages**: a HF dataset with a single `messages` column containing a list of chat turns. The trainer interprets the whole conversation as one sample, applies role-based loss masking, and trains over all assistant turns.
 
 If both columns are present, `messages` takes precedence.
@@ -158,6 +174,14 @@ enable_thinking = false
 ```
 
 If a model needs another template control, add it to that model's renderer config in `renderers` (for example a new field on the relevant `*RendererConfig`) and consume it in the renderer implementation.
+
+For a text-only checkpoint with the exact `VERBATIM_CHATML_TEMPLATE`, use an
+explicit `[renderer] name = "chatml-verbatim"`. It preserves inline reasoning and
+protocol text, provides body/stop attribution, and adds no thinking scaffold.
+Structured reasoning/tool fields and media are unsupported and rejected. Verify
+the checkpoint's actual token stream and prompt/completion mask; selecting a
+stock model-family renderer is not evidence that a fine-tune's template matches.
+This choice does not require changing optimizer or numerical dtype settings.
 
 **Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5.
 
@@ -252,6 +276,13 @@ HF-compatible weight snapshots are written under `<output_dir>/weights/step_N/` 
 ```bash
 uv run hf upload <user>/<model>-RL outputs/weights/step_100
 ```
+
+Uniform FP16/BF16/FP32/FP64 weight exports record that dtype in a copy of the
+model config, including nested text/vision configs. Mixed and quantized exports
+retain their configured dtype metadata. This copy is prepared before sharded
+serialization consumes the weight mapping; the live training config and
+optimizer precision remain unchanged. All-BF16 checkpoints therefore declare
+BF16 for automatic serving dtype selection.
 
 For LoRA runs, set `ckpt.weights.save_adapter_separately = true` to also write the raw adapter alongside the merged weights — useful when serving the adapter through a separate `/load_lora_adapter` call.
 

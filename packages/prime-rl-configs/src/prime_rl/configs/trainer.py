@@ -405,6 +405,12 @@ OptimizerConfig: TypeAlias = Annotated[
 
 
 class WeightCheckpointConfig(BaseConfig):
+    keep_last: int | None = Field(None, ge=1)
+    """Override recency retention for weight snapshots. None inherits the full-checkpoint policy."""
+
+    keep_interval: int | None = Field(None, ge=1)
+    """Override periodic retention for weight snapshots. None inherits the full-checkpoint policy."""
+
     save_sharded: bool = True
     """Save the weight checkpoint in sharded format."""
 

@@ -97,6 +97,27 @@ def _safe_mean(values: Tensor, mask: Tensor) -> Tensor:
     return values[mask].sum() / denom
 
 
+def _masked_logprobs(inputs: LossInputs) -> tuple[Tensor, Tensor]:
+    return (
+        torch.where(inputs.loss_mask, inputs.trainer_logprobs, 0.0),
+        torch.where(inputs.loss_mask, inputs.inference_logprobs, 0.0),
+    )
+
+
+def _policy_gradient_term(log_importance_ratio: Tensor, signal: Tensor, keep_mask: Tensor) -> Tensor:
+    # Exclude zero/drop contributions before exp: multiplying an overflow by
+    # zero afterwards leaves a NaN loss and a NaN backward path.
+    active = keep_mask & (signal != 0)
+    return torch.where(active, signal, 0.0) * torch.exp(torch.where(active, log_importance_ratio, 0.0))
+
+
+def _weighted_sum(per_token_loss: Tensor, inputs: LossInputs) -> Tensor:
+    selected = per_token_loss[inputs.loss_mask]
+    if inputs.loss_weights is not None:
+        selected = selected * inputs.loss_weights[inputs.loss_mask]
+    return selected.sum()
+
+
 def compute_importance_ratio_and_mismatch_kl(
     trainer_logprobs: Tensor, inference_logprobs: Tensor
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -118,12 +139,11 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     probability decreased too much (trust region violation in the downweight
     direction).
     """
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     advantages = inputs.advantages
     loss_mask = inputs.loss_mask
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -141,12 +161,11 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     keep_mask = loss_mask & ~is_masked
 
     advantages = loss_config.adv_tau * advantages
-    pg_loss = keep_mask * advantages * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + loss_config.kl_tau * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, advantages, keep_mask)
+    per_token_loss = -pg_loss
+    if loss_config.kl_tau:
+        per_token_loss = per_token_loss + loss_config.kl_tau * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     metrics = {
         "masked_mismatch_kl": _safe_mean(mismatch_kl, loss_mask & is_masked),  # all trainable, masked tokens
@@ -165,12 +184,11 @@ def ipo_loss_fn(inputs: LossInputs, loss_config: IPOLossConfig) -> LossOutputs:
     """IPO loss type: a symmetric trust region (mask tokens whose probability
     moved more than ``ipo_threshold`` in absolute terms), policy gradient via
     the importance ratio, and a squared-log-ratio KL regularizer."""
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     advantages = inputs.advantages
     loss_mask = inputs.loss_mask
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -180,12 +198,11 @@ def ipo_loss_fn(inputs: LossInputs, loss_config: IPOLossConfig) -> LossOutputs:
     keep_mask = loss_mask & ~is_masked
 
     advantages = loss_config.adv_tau * advantages
-    pg_loss = keep_mask * advantages * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + loss_config.kl_tau * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, advantages, keep_mask)
+    per_token_loss = -pg_loss
+    if loss_config.kl_tau:
+        per_token_loss = per_token_loss + loss_config.kl_tau * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     metrics = {
         "masked_mismatch_kl": _safe_mean(mismatch_kl, loss_mask & is_masked),  # all trainable, masked tokens
@@ -205,15 +222,15 @@ def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
     inference probability; a squared-log-ratio term regularizes drift. Scalar
     advantages are not read — ref_kl algorithms ship none.
     """
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     ref_logprobs = inputs.ref_logprobs
     loss_mask = inputs.loss_mask
 
     if ref_logprobs is None:
         raise ValueError("ref_kl loss type requires ref_logprobs — use the 'opd' or 'opsd' algorithm.")
+    ref_logprobs = torch.where(loss_mask, ref_logprobs, 0.0)
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -224,12 +241,9 @@ def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
 
     ref_kl = ref_logprobs - trainer_logprobs
 
-    pg_loss = keep_mask * ref_kl.detach() * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + 1e-3 * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, ref_kl.detach(), keep_mask)
+    per_token_loss = -pg_loss + 1e-3 * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     # Namespaced: the rl loss fn emits same-named trust-region metrics with a
     # different definition, and mixed batches run both fns in one step.
@@ -249,10 +263,7 @@ def ce_loss_fn(inputs: LossInputs) -> LossOutputs:
     trainer_logprobs = inputs.trainer_logprobs
     loss_mask = inputs.loss_mask
 
-    nll = -trainer_logprobs
-    if inputs.loss_weights is not None:
-        nll = nll * inputs.loss_weights
-    loss = nll[loss_mask].sum()
+    loss = _weighted_sum(-trainer_logprobs, inputs)
     metrics = {
         "nll": _safe_mean(-trainer_logprobs, loss_mask),
     }
@@ -366,7 +377,7 @@ def compute_loss(
     # truncated distillation sample, whose stamped streams survive as all-zero
     # prefixes) must still return a backward-able loss so every rank runs
     # backward and FSDP collectives stay in sync.
-    rl_loss = trainer_logprobs[0].sum() * 0.0
+    rl_loss = trainer_logprobs[0][:0].sum()
     ce_loss = 0.0
     ref_kl_loss = 0.0
     for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, rl_norm, ce_norm, ref_kl_norm in zip(

@@ -1,6 +1,7 @@
 import json
 import uuid
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any, Literal, TypedDict, cast
 
 import numpy as np
@@ -18,6 +19,36 @@ from prime_rl.configs.sft import DataConfig, LossMaskConfig, SFTDataConfig
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.chat_template import deserialize_tool_calls, normalize_messages
 from prime_rl.utils.logger import get_logger
+
+
+class _SFTLossRenderer:
+    """Keep context intact and track model-owned targets inside the loss boundary."""
+
+    def __init__(self, renderer: Renderer, prompt_messages: int):
+        self.renderer = renderer
+        self.prompt_messages = prompt_messages
+        self.sampled_mask: list[bool] = []
+
+    def render(self, messages, **kwargs):
+        rendered = self.renderer.render(messages, **kwargs)
+        indices = [index if index >= self.prompt_messages else -1 for index in rendered.message_indices]
+        sampled = list(rendered.sampled_mask)
+        if (
+            sampled and self.prompt_messages
+            and messages[self.prompt_messages - 1]["role"] == "assistant"
+            and messages[self.prompt_messages]["role"] != "assistant"
+        ):
+            # GLM-style user/tool openers can be sampled stops owned by the
+            # preceding assistant. At the split boundary that assistant is prompt.
+            sampled = [
+                keep and index != self.prompt_messages
+                for keep, index in zip(sampled, rendered.message_indices)
+            ]
+        self.sampled_mask = [keep and index >= 0 for keep, index in zip(sampled, indices)]
+        return replace(rendered, message_indices=indices, sampled_mask=sampled)
+
+    def get_stop_token_ids(self):
+        return self.renderer.get_stop_token_ids()
 
 
 class Sample(TypedDict):
@@ -222,17 +253,21 @@ class SFTDataset(StatefulIterableDataset):
         self.data_world_size = get_world().world_size // non_dp_size * num_workers
 
     def _process(self, example: dict) -> dict | None:
-        def resolve_messages(example: dict) -> list[dict]:
+        def resolve_messages(example: dict) -> tuple[list[dict], int]:
             # `messages` takes precedence over explicit split fields and is interpreted
             # as a whole-chat training sample with an empty prompt. Null-check rather
             # than key-check: Arrow schema union adds `messages: null` to
             # prompt/completion rows whenever other rows have a `messages` column.
             if example.get("messages") is not None:
                 messages = normalize_messages(example["messages"], default_role="assistant")
+                prompt_count = 0
             elif example.get("prompt") is not None and example.get("completion") is not None:
-                messages = normalize_messages(example["prompt"], default_role="user") + normalize_messages(
-                    example["completion"], default_role="assistant"
-                )
+                prompt = normalize_messages(example["prompt"], default_role="user")
+                completion = normalize_messages(example["completion"], default_role="assistant")
+                if not completion:
+                    raise ValueError("prompt-completion SFT examples require a non-empty completion")
+                prompt_count = len(prompt)
+                messages = prompt + completion
             else:
                 raise ValueError(
                     "All examples in the dataset must have either a 'messages' column "
@@ -242,9 +277,9 @@ class SFTDataset(StatefulIterableDataset):
             # Strip nulls before deserializing so genuine nulls inside tool-call
             # argument strings survive.
             messages = [_drop_null_fields(m) for m in messages]
-            return deserialize_tool_calls(messages)
+            return deserialize_tool_calls(messages), prompt_count
 
-        messages = resolve_messages(example)
+        messages, prompt_count = resolve_messages(example)
 
         # Parse available tools, if present - assumes OAI format. Accepts either
         # `tools` or `tool_defs` (the verifiers rollout format), as either a
@@ -294,8 +329,9 @@ class SFTDataset(StatefulIterableDataset):
         # body-only path: the message content is trained, not the role
         # scaffolding (e.g. <|im_start|>assistant) the harness emits.
         content_sft_roles = {role for role in ("user", "system", "tool") if getattr(self.loss_mask_config, role)}
+        renderer = _SFTLossRenderer(self.renderer, prompt_count)
         sample = build_training_sample(
-            self.renderer,
+            cast(Renderer, renderer),
             messages,
             role_to_mask=role_to_mask,
             tools=tools,
@@ -304,6 +340,11 @@ class SFTDataset(StatefulIterableDataset):
         )
         input_ids = list(sample.token_ids)
         loss_mask = list(sample.loss_mask)
+        if self.loss_mask_config.assistant and content_sft_roles:
+            # Body-only role supervision is additive: it must not remove a
+            # model-sampled stop attributed to the following user/tool message.
+            for index, sampled in enumerate(renderer.sampled_mask):
+                loss_mask[index] = loss_mask[index] or sampled
         mm = sample.multi_modal_data
         mm_token_type_ids = list(sample.mm_token_type_ids) if sample.mm_token_type_ids is not None else None
         if mm is not None and mm.mm_items and not self.multimodal:

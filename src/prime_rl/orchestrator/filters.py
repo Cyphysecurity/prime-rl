@@ -134,11 +134,26 @@ def is_censored_rollout(rollout: Rollout) -> bool:
 
     ``timeout_reached`` is the legacy v0 spelling. Older Verifiers records did
     not also set their truncation bit, so retain the explicit stop condition in
-    addition to ``Trace.is_truncated``. This predicate is shared by training's
-    pre-baseline filter and evaluation's effective-result view so the two paths
-    cannot silently disagree about censoring.
+    addition to ``Trace.is_truncated``. Explicit environment censoring takes
+    precedence over a final-response marker or a resolved generation limit:
+    neither makes a later infrastructure failure an observed task outcome.
+    This predicate is shared by training's pre-baseline filter and evaluation's
+    effective-result view so the two paths cannot disagree about censoring.
     """
-    return rollout.is_truncated or rollout.stop_condition == "timeout_reached"
+    info = rollout.info or {}
+    training_censor = info.get("training_censor")
+    infrastructure_censor = info.get("infrastructure_censor")
+    explicit_censor = (
+        isinstance(training_censor, dict) and training_censor.get("scoring_status") == "censored"
+    ) or (
+        isinstance(infrastructure_censor, dict) and infrastructure_censor.get("outcome_known") is False
+    )
+    return (
+        explicit_censor
+        or rollout.metrics.get("censored_reward") == 1.0
+        or rollout.is_truncated
+        or rollout.stop_condition == "timeout_reached"
+    )
 
 
 def setup_filter(config: FilterConfig, vocab_size: int) -> RolloutFilter:

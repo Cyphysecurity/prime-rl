@@ -2,6 +2,7 @@ import asyncio
 import uuid
 from types import SimpleNamespace
 
+import pytest
 import verifiers.v1 as vf
 
 from prime_rl.orchestrator.filters import CensoredRolloutFilter, ZeroAdvantageFilter
@@ -131,7 +132,8 @@ def test_zero_advantage_group_does_not_consume_batch_slots() -> None:
     assert observations[-1][1]["trainable"] is True
 
 
-def test_censored_rollouts_are_removed_before_grpo_baseline() -> None:
+@pytest.mark.parametrize("censor_source", ["framework", "explicit_info", "metric"])
+def test_censored_rollouts_are_removed_before_grpo_baseline(censor_source) -> None:
     env = SimpleNamespace(
         config=SimpleNamespace(group_size=4),
         algorithm=_GroupRelativeAlgorithm(),
@@ -156,6 +158,13 @@ def test_censored_rollouts_are_removed_before_grpo_baseline() -> None:
     timeout.stop_condition = "harness_timeout"
     context_limit = _rollout(reward=0.0, group_id=group_id, task_idx=0)
     context_limit.stop_condition = "context_length"
+    if censor_source != "framework":
+        context_limit.stop_condition = "has_final_env_response"
+        context_limit.info = {"resolved_generation_truncation": {"count": 1}}
+        if censor_source == "explicit_info":
+            context_limit.info["infrastructure_censor"] = {"outcome_known": False, "reason": "test_timeout"}
+        else:
+            context_limit.metrics["censored_reward"] = 1.0
 
     batch = None
     for rollout in (success, genuine_failure, timeout, context_limit):

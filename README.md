@@ -27,6 +27,25 @@ prime-rl: Async RL Training at Scale
   </a>
 </p>
 
+## Fork integration snapshot
+
+The `chore/t3-report-20260922` branch preserves the SU research integration:
+explicit infrastructure-censor filtering, finite training segment boundaries,
+prompt/completion loss masks, numerically safe masked losses, serving export dtype
+metadata, and separate retention of resumable checkpoints and weight exports.
+These changes do not alter optimization or reduction dtype defaults.
+
+The companion text-only `chatml-verbatim` renderer is distributed as an
+[applicable patch with its pinned base](patches/README.md). Apply it after
+initializing submodules and before `uv sync`; the renderer source, configuration,
+documentation and CPU tests are all included. This avoids a reference to an
+unpublished renderer submodule commit.
+
+See [training documentation](docs/training.md) for the effective contracts and
+`tests/unit/train/rl/test_loss_masks.py`, `tests/unit/train/test_weight_export.py`,
+`tests/unit/train/sft/test_sft_dataset.py` and `tests/unit/orchestrator/test_filters.py`
+for focused checks. Model weights and experiment traces are separate artifacts.
+
 ## Overview
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:

@@ -1,6 +1,7 @@
 import math
 import uuid
 
+import pytest
 import verifiers.v1 as vf
 
 from prime_rl.configs.orchestrator import (
@@ -273,6 +274,21 @@ def test_censored_rollout_filter_detects_resource_truncation_only():
     unresolved_length.nodes[-1].sampled = True
     unresolved_length.calls = [vf.ModelCall(node=0, finish_reason="length")]
     assert censored_filter.check(unresolved_length).detected is True
+
+
+@pytest.mark.parametrize("source", ["training_censor", "infrastructure_censor", "metric"])
+def test_explicit_censor_survives_final_response_and_resolved_length(source):
+    rollout = _make_rollout([1], [-1.0], reward=0.0)
+    rollout.stop_condition = "has_final_env_response"
+    rollout.info = {"resolved_generation_truncation": {"count": 1}}
+    if source == "training_censor":
+        rollout.info[source] = {"scoring_status": "censored", "reason": "test_infrastructure:isolated_wall_timeout"}
+    elif source == "infrastructure_censor":
+        rollout.info[source] = {"outcome_known": False, "reason": "test_infrastructure:isolated_wall_timeout"}
+    else:
+        rollout.metrics["censored_reward"] = 1.0
+    assert rollout.is_truncated is False
+    assert CensoredRolloutFilter(name="censored_rollout").check(rollout).detected is True
 
 
 def test_setup_filters_multiple():

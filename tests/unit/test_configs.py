@@ -668,6 +668,12 @@ def test_sft_rejects_default_renderer_for_real_data():
     with pytest.raises(ValidationError, match="requires a typed renderer"):
         SFTConfig.model_validate({"renderer": {"name": "default"}})
 
+    config = SFTConfig.model_validate({
+        "tokenizer": {"name": "/local/explicit-verbatim-checkpoint"},
+        "renderer": {"name": "chatml-verbatim"},
+    })
+    assert config.renderer.name == "chatml-verbatim"
+
 
 def test_sft_allows_unused_default_renderer_for_fake_data():
     config = SFTConfig.model_validate(

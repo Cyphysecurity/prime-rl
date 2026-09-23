@@ -793,7 +793,7 @@ class Orchestrator:
         self.train_sink.reset_pre_filter_stats()
         if not self.policy_synchronized_eval:
             self.maybe_trigger_eval(self.progress.step)
-        if config.max_steps is not None and self.progress.step >= config.max_steps:
+        if config.max_steps is not None and step >= config.max_steps:
             await self.begin_draining()
         trim_process_memory()
 

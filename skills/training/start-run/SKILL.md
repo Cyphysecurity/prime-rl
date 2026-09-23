@@ -92,3 +92,23 @@ curl http://localhost:8000/v1/chat/completions \
 - `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
 - `configs/debug/` — minimal debug configs
 - `examples/` — full example configs (e.g. `reverse-text/`)
+
+## Frozen-policy prompt likelihood audits
+
+Use an isolated inference service, explicit idle GPUs, and separate HTTP/RPC ports
+for teacher-forced comparisons alongside a live run. Feed identical saved token
+IDs and scoring masks to both frozen policies; preserve the sampling temperature,
+precision, source version, and scoring configuration.
+
+Prompt log probabilities materialize full-vocabulary logits during prefill, so a
+KV reservation suitable for generation can exhaust memory during scoring. Leave
+additional memory headroom and bound `vllm_extra.max_num_batched_tokens`. A tested
+35B/four-H100 scoring setup uses `gpu_memory_utilization = 0.50`,
+`max_num_batched_tokens = 1024`, `max_num_seqs = 1`, and disabled prefix caching.
+Validate a real prompt-logprob request before treating startup as a passed check;
+do not change optimization or reduction dtypes to solve this memory issue.
+
+Include a repeated identical input as a numerical control. Report teacher-forced
+likelihood changes separately from on-policy KL and interactive success rates.
+Retain failed attempts in distinct output namespaces and terminate only the
+inference process group launched for the diagnostic.

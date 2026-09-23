@@ -21,6 +21,7 @@ def mk(
     has_error: bool = False,
     error_type: str = "error",
     stop_condition: str | None = None,
+    info: dict | None = None,
     metrics: dict | None = None,
     rewards: dict | None = None,
     env_name: str = "env",
@@ -52,6 +53,7 @@ def mk(
         has_error=has_error,
         error=SimpleNamespace(type=error_type) if has_error else None,
         stop_condition=stop_condition,
+        info=info or {},
         metrics=metrics or {},
         env_name=env_name,
         group_id=group_id,
@@ -231,7 +233,8 @@ def test_eval_avg_at_k_and_pass_k():
     assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
 
 
-def test_eval_effective_excludes_context_limit_and_timeout_censoring():
+@pytest.mark.parametrize("censor_source", ["framework", "explicit_info", "metric"])
+def test_eval_effective_excludes_context_limit_and_timeout_censoring(censor_source):
     valid = [mk(reward=15 / 13, group_id=f"g{i}") for i in range(13)]
     context_limited = [
         mk(
@@ -247,6 +250,12 @@ def test_eval_effective_excludes_context_limit_and_timeout_censoring():
         group_id="g15",
         stop_condition="timeout_reached",
     )
+    if censor_source != "framework":
+        legacy_timeout.stop_condition = "has_final_env_response"
+        if censor_source == "explicit_info":
+            legacy_timeout.info["training_censor"] = {"scoring_status": "censored", "reason": "test_timeout"}
+        else:
+            legacy_timeout.metrics["censored_reward"] = 1.0
     rollouts = EvalRollouts(valid + context_limited + [legacy_timeout])
 
     assert rollouts.metrics.reward.mean() == pytest.approx(0.9375)

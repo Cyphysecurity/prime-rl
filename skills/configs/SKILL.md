@@ -58,6 +58,12 @@ CLI: `--orchestrator.train.env.0.env.taskset.id reverse-text-v1`.
 
 **Policy-synchronized eval** — set `orchestrator.eval.trigger_on_policy_update = true` when eval checkpoints must correspond to fully applied policy versions rather than trainer-batch admission. The startup cohort is stored at policy v0; intervals are policy-version intervals; the final policy is forced for finite runs; and the next update waits for the active eval to finish. This mode requires filesystem weight broadcast.
 
+**Finite training segments** — `max_steps` is the absolute final optimizer step,
+including after a checkpoint resume. The orchestrator advances `progress.step`
+immediately after sending a batch, so its stop decision must use the step just
+shipped. Check both the penultimate and final batches when validating segment
+boundaries; a one-step run alone does not establish correct multi-step stopping.
+
 **Adaptive finite-task sampling** — add
 `[orchestrator.train.env.adaptive_task_sampling]` to a finite train
 environment. It gives every task `min_samples_per_task` exposures, then mixes a
@@ -75,7 +81,12 @@ the trainer-bound batch is full. Set `orchestrator.max_train_groups_per_batch`
 to a finite retry budget so a pathological stream fails instead of collecting
 forever. The `censored_rollout` pre-batch filter is applied before
 group-relative scoring and excludes time/context/length-truncated outcomes
-without turning their placeholder zero rewards into negative credit.
+without turning their placeholder zero rewards into negative credit. It also
+honors explicit `Trace.info.training_censor.scoring_status = "censored"`,
+`Trace.info.infrastructure_censor.outcome_known = false`, or the bridge metric
+`censored_reward = 1`. These override a final-response marker and a resolved
+generation limit. An environment that ends normally to report a test-service
+failure must retain this censor metadata; a zero scalar alone is insufficient.
 
 **`BaseModel | None` fields** — bare flag enables defaults; nested override enables and sets:
 
@@ -86,7 +97,51 @@ without turning their placeholder zero rewards into negative credit.
 
 In TOML, an empty section header (`[ckpt]`) does the same.
 
+## SFT loss boundaries
+
+With `prompt`/`completion` rows, every prompt token is context-only, including
+assistant history. `[data.loss_mask]` selects roles within the nonempty completion;
+opting into user/tool content does not unmask those roles in the prompt. Use
+`messages` rows for whole-conversation supervision. Renderer-owned sampled stop
+markers remain targets when they close a completion turn. Check the actual mask
+on a multi-turn row before changing dataset layout or renderer.
+
+Fine-tune paths require an explicit renderer that matches the saved template,
+not merely the model architecture. For text-only checkpoints containing the exact
+`VERBATIM_CHATML_TEMPLATE`, select `[renderer] name = "chatml-verbatim"`. It trains
+assistant body/stop tokens, masks headers/separators, preserves inline protocol
+text, and rejects structured reasoning/tools, media and ambiguous header/body
+token merges. Do not carry another renderer's `enable_thinking` or
+`preserve_thinking` fields into this config. Check the real checkpoint tokenizer,
+the actual SFT mask, and serving's separately configured generation prefix using
+a CPU canary before launching. No optimizer or dtype change is needed for this
+renderer choice.
+
+## Serving weight exports
+
+Weight-only checkpoints containing one FP16/BF16/FP32/FP64 floating dtype record
+it in a copied model config and its nested components. Integer buffers do not
+determine that dtype. Mixed and quantized exports preserve configured dtype
+metadata, since their submodel compute settings cannot be inferred from one
+storage dtype. Prepare the copy before sharded saving consumes the mapping.
+Do not copy optimization precision into a
+serving snapshot or mutate the live training config to correct export metadata.
+Check tensor headers and the effective text/vision config together when
+diagnosing an automatic serving-dtype mismatch. Neither `optimization_dtype`
+nor `reduce_dtype` needs to change for this export behavior.
+
 ## RL trainer token exports
+
+Built-in component masks apply before probability-ratio arithmetic and token
+weighting. A trust-region drop removes only its policy-gradient term, retaining
+KL when enabled. Zero signals and empty components have no policy-gradient
+contribution; invalid active-token values remain visible. Verify these semantics
+with the CPU `tests/unit/train/rl/test_loss_masks.py` checks before changing loss
+code. Use `uv run --no-sync pytest --noconftest -p no:cacheprovider` with pytest
+plugin autoload disabled for isolated checks on a shared host: the repository's
+general conftest contains process cleanup unsuitable for that environment. Stage
+candidate source/tests separately and verify import paths and file hashes when
+testing against an existing pinned runtime.
 
 For rollout debugging, enable trainer-side token export with `trainer.enable_token_export = true` (or `--enable-token-export` when running the trainer entrypoint directly). It writes one JSONL record per exported sequence. Single-run/fallback exports go under `output_dir/token_exports/step_<step>/rank_<rank>.jsonl`; multi-run trainer exports with packer metadata go under the owning run directory, `output_dir/<run_id>/token_exports/step_<run_step>/rank_<rank>.jsonl`. Each record stores aligned per-token arrays for token ids, loss mask, component weight streams (rl/ce/ref_kl), advantages, entropy, mismatch KL, inference/trainer logprobs, importance ratios, probability deltas, and masking diagnostics. It does not decode token text in the trainer.
 
@@ -97,6 +152,16 @@ enable_token_export = true
 Leave it unset for normal training. When enabled, it exports every sequence from each exporting rank.
 
 ## Key files
+
+Checkpoint retention can differ for resumable state and serving snapshots.
+`ckpt.keep_last` and `ckpt.keep_interval` govern full training state;
+`ckpt.weights.keep_last` and `ckpt.weights.keep_interval` override the corresponding
+weight-snapshot policies. Omitted weight overrides inherit the full-state policy.
+In a composed RL config, put weight overrides under `trainer.ckpt.weights`;
+the shared top-level `ckpt` accepts only the shared state-checkpoint fields.
+For a short pilot on limited disk, retain one resumable checkpoint and enough
+weight snapshots for the planned evaluations. Allow space for both the new and
+previous full checkpoints during a save, plus retained weight snapshots.
 
 - `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
 - `configs/debug/` — minimal debug configs
