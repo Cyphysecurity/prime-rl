@@ -422,6 +422,7 @@ def test_elastic_clients_preserve_renderer_model_name_when_model_name_updates():
             client_config=client_config,
             model_name="Qwen/Qwen3-VL-4B-Instruct",
             train_client_type="renderer",
+            eval_client_type="renderer",
             renderer_config=renderer_settings,
         )
         pool._servers = {
@@ -429,11 +430,12 @@ def test_elastic_clients_preserve_renderer_model_name_when_model_name_updates():
         }
 
         pool.update_model_name("r8-smoke")
-        clients = pool.train_clients
+        train_clients = pool.train_clients
+        eval_clients = pool.eval_clients
 
-        # `renderer_model_name` stays pinned to the original base model even after the
-        # served model name flips to the LoRA adapter (`r8-smoke`).
-        assert clients == [
+        # Both client sets stay pinned to the original base renderer even after
+        # the served model name flips to the LoRA adapter (`r8-smoke`).
+        expected = [
             TrainClientConfig(
                 renderer=renderer_settings,
                 renderer_model_name="Qwen/Qwen3-VL-4B-Instruct",
@@ -442,3 +444,5 @@ def test_elastic_clients_preserve_renderer_model_name_when_model_name_updates():
                 headers={},
             )
         ]
+        assert train_clients == expected
+        assert eval_clients == expected

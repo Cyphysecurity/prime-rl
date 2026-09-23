@@ -309,9 +309,11 @@ def train(config: TrainerConfig):
         forward_backward_start_time = time.perf_counter()
         seq_len = micro_batches[0]["input_ids"].shape[1]
 
-        # Normalize each loss component by its own global (dp_cp) token count, so every rank
-        # divides by the same denominator. With a per-rank denominator, ranks with fewer loss
-        # tokens implicitly upweight their per-token gradient contribution after FSDP averaging.
+        # Normalize each loss component by its own global (dp_cp) averaging mass, so every rank
+        # divides by the same denominator. The default mass is one per member token; optional
+        # reciprocal per-rollout weights make one rollout contribute one unit regardless of
+        # length. With a per-rank denominator, ranks with fewer loss tokens implicitly upweight
+        # their gradient contribution after FSDP averaging.
         # FSDP's per-rank divide is undone after the microbatch loop via
         # fsdp_gradient_divide_factor. One batched collective keeps every rank issuing the same
         # op regardless of which components its samples carry.
@@ -321,17 +323,25 @@ def train(config: TrainerConfig):
         for micro_batch in micro_batches:
             mask = micro_batch["loss_mask"]
             rl_w = micro_batch["rl_weights"]
-            local_rl_scale += int((mask & (rl_w != 0)).sum()) if rl_w is not None else int(mask.sum())
+            rl_members = mask & (rl_w != 0) if rl_w is not None else mask
+            rl_norm = micro_batch["rl_normalization_weights"]
+            local_rl_scale += float(rl_norm[rl_members].sum()) if rl_norm is not None else int(rl_members.sum())
             if micro_batch["ce_weights"] is not None:
-                local_ce_scale += int((micro_batch["ce_weights"] != 0).sum())
+                ce_members = micro_batch["ce_weights"] != 0
+                ce_norm = micro_batch["ce_normalization_weights"]
+                local_ce_scale += float(ce_norm[ce_members].sum()) if ce_norm is not None else int(ce_members.sum())
             if micro_batch["ref_kl_weights"] is not None:
-                local_ref_kl_scale += int((micro_batch["ref_kl_weights"] != 0).sum())
+                ref_kl_members = micro_batch["ref_kl_weights"] != 0
+                ref_kl_norm = micro_batch["ref_kl_normalization_weights"]
+                local_ref_kl_scale += (
+                    float(ref_kl_norm[ref_kl_members].sum()) if ref_kl_norm is not None else int(ref_kl_members.sum())
+                )
         global_scales = torch.tensor(
-            [local_rl_scale, local_ce_scale, local_ref_kl_scale], dtype=torch.int64, device="cuda"
+            [local_rl_scale, local_ce_scale, local_ref_kl_scale], dtype=torch.float64, device="cuda"
         )
         dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
         dist.all_reduce(global_scales, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        rl_scale, ce_scale, ref_kl_scale = (max(scale, 1) for scale in global_scales.tolist())
+        rl_scale, ce_scale, ref_kl_scale = (max(scale, 1.0) for scale in global_scales.tolist())
 
         logger.debug(f"Starting forward and backward pass ({batch_size=})")
         tensors = Tensors()  # Used to accumulate tensor statistics across micro-batches and ranks for logging
@@ -351,6 +361,21 @@ def train(config: TrainerConfig):
             ce_weights = micro_batch["ce_weights"].to("cuda") if micro_batch["ce_weights"] is not None else None
             ref_kl_weights = (
                 micro_batch["ref_kl_weights"].to("cuda") if micro_batch["ref_kl_weights"] is not None else None
+            )
+            rl_normalization_weights = (
+                micro_batch["rl_normalization_weights"].to("cuda")
+                if micro_batch["rl_normalization_weights"] is not None
+                else None
+            )
+            ce_normalization_weights = (
+                micro_batch["ce_normalization_weights"].to("cuda")
+                if micro_batch["ce_normalization_weights"] is not None
+                else None
+            )
+            ref_kl_normalization_weights = (
+                micro_batch["ref_kl_normalization_weights"].to("cuda")
+                if micro_batch["ref_kl_normalization_weights"] is not None
+                else None
             )
             routed_experts = (
                 micro_batch["routed_experts"].to("cuda") if micro_batch["routed_experts"] is not None else None
@@ -473,6 +498,15 @@ def train(config: TrainerConfig):
                 rl_weights=rl_weights.squeeze().split(sequence_lengths) if rl_weights is not None else None,
                 ce_weights=ce_weights.squeeze().split(sequence_lengths) if ce_weights is not None else None,
                 ref_kl_weights=ref_kl_weights.squeeze().split(sequence_lengths) if ref_kl_weights is not None else None,
+                rl_normalization_weights=rl_normalization_weights.squeeze().split(sequence_lengths)
+                if rl_normalization_weights is not None
+                else None,
+                ce_normalization_weights=ce_normalization_weights.squeeze().split(sequence_lengths)
+                if ce_normalization_weights is not None
+                else None,
+                ref_kl_normalization_weights=ref_kl_normalization_weights.squeeze().split(sequence_lengths)
+                if ref_kl_normalization_weights is not None
+                else None,
                 rl_loss_fn=rl_loss_fn,
                 rl_scale=rl_scale,
                 ce_scale=ce_scale,

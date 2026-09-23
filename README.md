@@ -27,6 +27,26 @@ prime-rl: Async RL Training at Scale
   </a>
 </p>
 
+## SU training integration
+
+The Cyphysecurity fork’s `main` branch includes the SU research integration:
+explicit infrastructure-censor filtering, finite training segment boundaries,
+prompt/completion loss masks, numerically safe masked losses, serving export dtype
+metadata, and separate retention of resumable checkpoints and weight exports.
+These changes do not alter optimization or reduction dtype defaults.
+
+The companion text-only `chatml-verbatim` renderer, fixed generation prefixes,
+and verifier cancellation/outcome fixes are distributed as
+[applicable patches with their pinned bases](patches/README.md). Apply both after
+initializing submodules and before `uv sync`; source, configuration, documentation
+and focused tests are included. The submodule pins retain the upstream versions
+used by `main`; all SU additions are preserved in the parent repository.
+
+See [training documentation](docs/training.md) for the effective contracts and
+`tests/unit/train/rl/test_loss_masks.py`, `tests/unit/train/test_weight_export.py`,
+`tests/unit/train/sft/test_sft_dataset.py` and `tests/unit/orchestrator/test_filters.py`
+for focused checks. Model weights and experiment traces are separate artifacts.
+
 ## Overview
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:

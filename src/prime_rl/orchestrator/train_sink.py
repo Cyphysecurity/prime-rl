@@ -3,12 +3,13 @@
 1. ``process_rollout`` — eager per-rollout tokenization (overlaps with
    dispatcher producing more rollouts), then the env algorithm's
    ``finalize_rollout`` (rollout-local scoring + any reference I/O). Errored
-   and untrainable rollouts skip this.
-2. ``process_group`` — filters errored rollouts, hands the trainable
-   survivors to the env algorithm's ``finalize_group`` (advantages +
-   per-sample wire stamping), runs the pre-batch filter pass.
-3. ``process_batch`` — applies post-batch filter annotations and assembles
-   the trainer-bound ``TrainingSample`` list. Returns a ``TrainBatch``.
+   censored, and untrainable rollouts skip this.
+2. ``process_group`` — removes errored, censored, and untrainable traces,
+   hands the scoreable survivors to the env algorithm's ``finalize_group``
+   (advantages + per-sample wire stamping), runs both ordinary filter passes,
+   and admits only effective rollouts to the batch.
+3. ``process_batch`` — assembles the trainer-bound ``TrainingSample`` list.
+   Returns a ``TrainBatch``.
 
 ``add()`` takes one episode (``list[Rollout]``) and returns
 ``TrainBatch | None``; group accounting counts episodes, never loose traces.
@@ -21,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 
 from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.envs import TrainEnvs
@@ -59,6 +61,7 @@ class TrainSink:
         token_batch_size: int | None,
         pre_filters: list[RolloutFilter],
         post_filters: list[RolloutFilter],
+        group_observer: Callable[..., None] | None = None,
     ) -> None:
         assert (batch_size is None) != (token_batch_size is None), (
             "Exactly one of batch_size / token_batch_size must be set"
@@ -69,13 +72,19 @@ class TrainSink:
         self.mm_token_type_ids_mapping = mm_token_type_ids_mapping
         self.batch_size = batch_size
         self.token_batch_size = token_batch_size
-        self.pre_filters = pre_filters
+        # Resource-truncation filters must run before group-relative scoring:
+        # excluding a censored rollout only after ``finalize_group`` would
+        # leave its placeholder reward in the GRPO baseline. Other pre-batch
+        # filters still run after advantages exist.
+        self.pre_group_filters = [filt for filt in pre_filters if getattr(filt, "before_group_scoring", False)]
+        self.pre_filters = [filt for filt in pre_filters if not getattr(filt, "before_group_scoring", False)]
         self.post_filters = post_filters
+        self.group_observer = group_observer
 
-        # Observation window for the next shipped batch: rollouts of groups
-        # finalized since the last ship (errored + filtered + survivors).
-        # In-progress groups stay out until they finalize.
-        self.pending_rollouts: TrainRollouts = TrainRollouts()
+        # Errored/filtered/untrainable observations waiting to accompany the
+        # next real shipment. Clean survivors live in ``pending_batch`` and
+        # enter the observation window only when their samples actually ship.
+        self.pending_observations: TrainRollouts = TrainRollouts()
         # Keyed by the dispatcher's group UUID. ``(env_name, task_idx)``
         # isn't unique — the same task can be re-sampled while an
         # earlier group is still in flight
@@ -154,8 +163,13 @@ class TrainSink:
         """Build training samples from the rollout's Trace (one per branch), walking the
         message graph. Training is renderer-only across all modes (RL/OPD student, SFT teacher),
         so every node already carries its tokens. Errored rollouts are dropped at the group
-        level, so skip them here; untrainable traces never become training data."""
-        if rollout.has_error or not rollout.agent.trainable:
+        level, pre-score censoring is repeated there to annotate the trace, and
+        untrainable auxiliary traces never become training data."""
+        if (
+            rollout.has_error
+            or not rollout.agent.trainable
+            or any(filt.enforce and filt.check(rollout).detected for filt in self.pre_group_filters)
+        ):
             return
         samples = await asyncio.to_thread(
             trace_to_samples,
@@ -170,61 +184,108 @@ class TrainSink:
         await self.train_envs.get(rollout.env_name).algorithm.finalize_rollout(rollout)
 
     async def process_group(self, group_id: uuid.UUID) -> None:
-        """Finalize one GRPO group: drop errored rollouts (the whole group
-        when ``requires_group_scoring`` and any failed), assign advantages,
-        run pre-batch filters, append survivors to ``pending_batch``."""
+        """Finalize one GRPO group: drop errored/censored/untrainable traces
+        (the whole group when ``requires_group_scoring`` and an outcome is
+        missing), assign advantages, run filters, and append effective
+        survivors to ``pending_batch``."""
         group = self.pending_groups.pop(group_id, [])
         self.pending_group_episodes.pop(group_id, None)
         if not group:
             return
-        # Window membership follows group finalization, not arrival: a rollout
-        # only becomes observable (metrics / persistence) once its whole group
-        # is finalized, so a batch's window never claims rollouts of a group
-        # that ships later. Dropped groups still land here — they were observed.
-        for r in group:
-            self.pending_rollouts.append(r)
         env_name = group[0].env_name
         task_idx = group[0].task.data.idx
-        survivors = [r for r in group if not r.has_error]
-        num_errored = len(group) - len(survivors)
+        non_errored = [r for r in group if not r.has_error]
+        num_errored = len(group) - len(non_errored)
 
-        # Group-scoring envs: any failure makes survivors' rewards unsafe
-        # (computed relative to the missing ones)
+        # Censored rollouts (timeouts, context/length limits) carry no known
+        # behavioral outcome. Detect and remove them before GRPO computes its
+        # group mean; filtering them afterward would still make their
+        # placeholder reward alter every completed rollout's advantage.
+        if self.pre_group_filters:
+            apply_filters(self.pre_group_filters, non_errored)
+        censored = [r for r in non_errored if r.is_filtered]
+        untrainable = [r for r in non_errored if not r.is_filtered and not r.agent.trainable]
+        scored_survivors = [r for r in non_errored if not r.is_filtered and r.agent.trainable]
+
+        # Filter admission metrics describe policy traces only. Auxiliary
+        # traces are observations, not candidates for the trainer.
+        for r in (*censored, *scored_survivors):
+            if not r.agent.trainable:
+                continue
+            self.pre_filter_seen += 1
+        filtered_by_name: dict[str, int] = {}
+        for r in censored:
+            if not r.agent.trainable:
+                continue
+            self.pre_filter_dropped += 1
+            for name, hit in r.filter_results.items():
+                if hit:
+                    self.pre_filter_dropped_by_name[name] = self.pre_filter_dropped_by_name.get(name, 0) + 1
+                    filtered_by_name[name] = filtered_by_name.get(name, 0) + 1
+
+        # Group-scoring envs: any missing/unknown member makes every survivor's
+        # relative reward unsafe, so retain the observations but drop the group.
         env = self.train_envs.get(env_name)
-        if num_errored > 0 and env.requires_group_scoring:
+        if (num_errored > 0 or censored) and env.requires_group_scoring:
+            self.pending_observations.rollouts.extend(group)
+            self._observe_group(
+                env_name,
+                task_idx,
+                rewards=None,
+                scored_rollouts=[],
+                admitted=False,
+                trainable=False,
+            )
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
-                f"rollouts={len(group)} (errored={num_errored}) | dropped: group-scored partial"
+                f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}) | "
+                "dropped: group-scored partial"
             )
             return
-        # Untrainable traces carry no samples and must not skew the group baseline.
-        survivors = [r for r in survivors if r.agent.trainable]
-        if not survivors:
+        if num_errored:
+            self.pending_observations.rollouts.extend(r for r in group if r.has_error)
+        self.pending_observations.rollouts.extend(censored)
+        self.pending_observations.rollouts.extend(untrainable)
+
+        if not scored_survivors:
+            self._observe_group(
+                env_name,
+                task_idx,
+                rewards=None,
+                scored_rollouts=[],
+                admitted=False,
+                trainable=False,
+            )
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
-                f"rollouts={len(group)} (errored={num_errored}) | dropped: no trainable survivors"
+                f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}, "
+                f"untrainable={len(untrainable)}) | "
+                "dropped: no scoreable rollouts"
             )
             return
 
         # Advantages + per-sample wire stamping (advantage stream, loss
         # routing) are the algorithm's job (finalize_group); the sink only
         # owns the grouping mechanics.
-        await env.algorithm.finalize_group(survivors)
+        await env.algorithm.finalize_group(scored_survivors)
 
         # The env has a single sampling temperature; fan it out per token
         # (context tokens are masked out, so their temperature is don't-care).
         temperature = env.sampling_args["temperature"]
-        for r in survivors:
+        for r in scored_survivors:
             for sample in r.samples:
                 sample.temperatures = [temperature] * len(sample.token_ids)
 
         if self.pre_filters:
-            apply_filters(self.pre_filters, survivors)
-        filtered_by_name: dict[str, int] = {}
-        num_filtered = 0
-        for r in survivors:
-            self.pre_filter_seen += 1
+            early_results = {id(r): dict(r.filter_results) for r in scored_survivors}
+            apply_filters(self.pre_filters, scored_survivors)
+            for r in scored_survivors:
+                r.filter_results = early_results[id(r)] | r.filter_results
+        num_filtered = len(censored)
+        candidates: list[Rollout] = []
+        for r in scored_survivors:
             if r.is_filtered:
+                self.pending_observations.append(r)
                 self.pre_filter_dropped += 1
                 num_filtered += 1
                 for name, hit in r.filter_results.items():
@@ -232,30 +293,81 @@ class TrainSink:
                         self.pre_filter_dropped_by_name[name] = self.pre_filter_dropped_by_name.get(name, 0) + 1
                         filtered_by_name[name] = filtered_by_name.get(name, 0) + 1
                 continue
-            # Reset annotations so the post-batch filter pass starts clean
+            # Reset annotations so the post-filter pass starts clean.
             r.filter_results = {}
             r.is_filtered = False
+            candidates.append(r)
+
+        # Post filters need group-level advantages, but not a completed train
+        # batch. Apply them before admission so enforced matches do not consume
+        # rollout slots or token budget. Running the whole pass here preserves
+        # monitoring detections on rollouts rejected by another filter.
+        if self.post_filters:
+            apply_filters(self.post_filters, candidates)
+        admitted_rollouts: list[Rollout] = []
+        for r in candidates:
+            if r.is_filtered:
+                self.pending_observations.append(r)
+                num_filtered += 1
+                for name, hit in r.filter_results.items():
+                    if hit:
+                        filtered_by_name[name] = filtered_by_name.get(name, 0) + 1
+                continue
+            admitted_rollouts.append(r)
             self.pending_batch.append(r)
             if self.token_batch_size is not None:
                 self.pending_tokens += payload_tokens(r)
 
+        self._observe_group(
+            env_name,
+            task_idx,
+            rewards=[float(r.reward) for r in scored_survivors],
+            scored_rollouts=scored_survivors,
+            admitted=bool(admitted_rollouts),
+            trainable=any(r.is_trainable for r in admitted_rollouts),
+        )
+
         # Per-group summary. One line per finalized group; per-filter
         # detection breakdown lives at debug level in ``apply_filters``
-        rewards = [r.reward for r in survivors]
+        rewards = [r.reward for r in scored_survivors]
         avg_reward = sum(rewards) / len(rewards) if rewards else 0.0
         filter_str = ", ".join(f"{n}={c}" for n, c in filtered_by_name.items()) if filtered_by_name else "—"
         get_logger().debug(
             f"Finished group | env={env_name} task_idx={task_idx} | "
-            f"rollouts={len(group)} (errored={num_errored}, filtered={num_filtered}) | "
+            f"rollouts={len(group)} (errored={num_errored}, censored={len(censored)}, "
+            f"untrainable={len(untrainable)}, filtered={num_filtered}) | "
             f"reward={avg_reward:.4f} | filters: {filter_str}"
+        )
+
+    def _observe_group(
+        self,
+        env_name: str,
+        task_idx: int,
+        *,
+        rewards: list[float] | None,
+        scored_rollouts: list[Rollout],
+        admitted: bool,
+        trainable: bool,
+    ) -> None:
+        if self.group_observer is None:
+            return
+        approvals = [float(r.metrics["approved"]) for r in scored_rollouts if "approved" in r.metrics]
+        approval_rate = sum(approvals) / len(approvals) if approvals else None
+        self.group_observer(
+            env_name,
+            task_idx,
+            rewards=rewards,
+            approval_rate=approval_rate,
+            admitted=admitted,
+            trainable=trainable,
         )
 
     def process_batch(self) -> TrainBatch:
         """Pop a cohort off ``pending_batch`` (by rollout count when
         ``batch_size`` is set, by token count when ``token_batch_size`` is
-        set), apply post-batch filter annotations, and assemble the
-        trainer-bound ``TrainingSample`` list. Overflow stays for the next
-        batch."""
+        set) and assemble the trainer-bound ``TrainingSample`` list. Overflow
+        stays for the next batch. All admitted rollouts already passed the
+        post-filter pass during group finalization."""
         if self.batch_size is not None:
             cohort = self.pending_batch[: self.batch_size]
             self.pending_batch = self.pending_batch[self.batch_size :]
@@ -272,22 +384,20 @@ class TrainSink:
             self.pending_batch = self.pending_batch[cut:]
             self.pending_tokens -= running
 
-        if self.post_filters:
-            apply_filters(self.post_filters, cohort)
-
         # Samples are pre-built by ``process_rollout``; ``process_group`` already stamped the
-        # advantage stream and loss routing on each sample. Filtered rollouts don't ship.
-        samples: list[TrainingSample] = [sample for r in cohort if not r.is_filtered for sample in r.samples]
+        # advantage stream and loss routing on each sample and admitted only filter survivors.
+        samples: list[TrainingSample] = [sample for r in cohort for sample in r.samples]
 
-        # ``rollouts`` is the observation window — every rollout of every group finalized since the
-        # last ship (errored + filtered + survivors) — while ``samples`` is the shipped cohort's
-        # trainable payload. ``rollouts.effective`` / ``rollouts.metrics`` derive the clean subset +
-        # metric views on demand. Reset the window only when the batch actually ships (non-empty
-        # samples) — an empty batch is dropped unlogged by the orchestrator, so keep accumulating its
-        # finalized groups (and any overflow) into the next shipped batch's window.
-        rollouts = self.pending_rollouts
+        # The observation window contains dropped observations accumulated
+        # since the prior shipment plus exactly this clean cohort. Clean
+        # overflow remains in ``pending_batch`` for the step where it ships.
+        rollouts = TrainRollouts([*self.pending_observations, *cohort])
         if samples:
-            self.pending_rollouts = TrainRollouts()
+            self.pending_observations = TrainRollouts()
+        else:
+            # The orchestrator does not persist/log an empty shipment, so keep
+            # its cohort visible for the next non-empty batch.
+            self.pending_observations.rollouts.extend(cohort)
         return TrainBatch(rollouts=rollouts, samples=samples)
 
     def reset_pre_filter_stats(self) -> None:

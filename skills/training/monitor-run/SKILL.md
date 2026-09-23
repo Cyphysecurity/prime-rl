@@ -18,6 +18,10 @@ description: Monitor an ongoing prime-rl training run — find the output direct
 Default cadence: **1 hour** (researcher can override). At each check-in:
 
 1. Confirm processes are alive.
+   Compare completed-rollout counts and the timestamps of the last rollout,
+   environment activity, and provider response with the previous review.
+   An orchestrator heartbeat and open ports alone do not establish progress.
+   After a restart, distinguish old appended log entries from the new launch.
 2. Grep logs for errors/warnings; note current step and key metrics.
 3. **Append** an entry to `{output_dir}/STATUS.md` (never overwrite):
 
@@ -48,6 +52,13 @@ tmux send-keys -t "$SESSION:Launcher" 'your command here' Enter
 ```
 
 After a restart, verify all processes are back up and progress resumed before the next check-in.
+
+Before recovering an incomplete batch, preserve its raw traces, resolved
+configuration, checkpoint sampler state, and the exact policy version. Replay
+saved episodes through the normal collector to retain error filtering and
+group-relative advantages; restore partial-group counters and retry only
+missing episodes. Verify tokens, masks, log probabilities, and task admissions
+against the saved evidence before using recovery on a live run.
 
 ---
 
@@ -161,7 +172,21 @@ The batches consumed by the trainer are shipped over ZMQ by default, so nothing 
 A few warnings are normal. Escalate when errors are persistent, growing, or hit a large fraction of rollouts.
 
 - **Env workers**: exceptions in env code, timeouts, sandbox errors, OOM kills (most common source — runs user code).
+- **Alive but stalled worker**: one busy CPU thread, idle inference, and no
+  environment/provider progress can indicate synchronous code holding the GIL.
+  Inspect a read-only stack before changing timeouts. An asyncio timeout cannot
+  interrupt a C regular expression holding the GIL; reproduce suspected inputs
+  in a subprocess with a hard deadline. Avoid debugger-injected Python calls
+  in a multithreaded live worker: GIL and debugger scheduler interactions can
+  prevent safe detachment. Use a validated checkpoint recovery when needed.
 - **Orchestrator**: empty/errored rollout spikes, weight-broadcast failures, checkpoint errors.
+- **Censor overlaps a known outcome**: inspect the final call's finish reason,
+  environment terminal metadata, reward receipt, and canonical pre-group filter
+  together. A length-capped response can already contain a definite policy
+  failure. For a confirmed case, validate the environment-to-trace resolution
+  and sample masks: retain the known reward and earlier complete turns, keep
+  the clipped node masked, and preserve real timeout/infrastructure censors.
+  Stage such corrections at the authorized boundary; do not rescore a live batch.
 - **Trainer**: NCCL/CUDA errors, OOM, NaN loss or gradients.
 - **Inference**: NCCL/CUDA errors, OOM, request timeouts.
 
@@ -181,3 +206,27 @@ PRIME-RL::Launcher
 ```
 
 For multi-node runs, trainer and inference processes are on separate nodes — use `srun` or `ssh` to inspect them.
+
+### Fixed-artifact evaluator checks
+
+Before repeating judgments, reproduce the saved scores and compare the exact
+original and anonymized judge-input projections, including initial source and
+any baseline or scope files. Keep historical verdicts outside the judge inputs,
+record hashes of actual primary requests, and keep provider failures separate
+from measured zero outcomes.
+
+A package can re-export a function with the same name as an evaluator submodule.
+Use `importlib.import_module("package.submodule")` when the audit needs module
+attributes; `from package import submodule` can return the function instead.
+Validate imports and artifact copies before making provider calls. Archive
+failed preflights separately, and do not relaunch a live audit because a status
+poll times out.
+
+Initial commits can differ between session copies even when their projected
+source is identical. Record each commit and compare source contents and coverage
+directly. Do not require commit-ID equality as a proxy for equal evaluator input;
+a source projection also does not establish equality of files outside its scope.
+
+When mirroring macOS artifacts to Linux, omit archive metadata (for example,
+use Python's `tarfile` on the explicit file set). Validate result files named by
+the manifest; AppleDouble `._*` files are metadata, not additional results.

@@ -172,6 +172,53 @@ def test_explicit_rl_weights_match_absent_stream():
     assert torch.equal(loss_absent, loss_explicit)
 
 
+def test_rollout_normalization_averages_rollout_means_instead_of_tokens():
+    trainer_logprobs = [
+        torch.zeros(2, dtype=torch.float32),
+        torch.zeros(4, dtype=torch.float32),
+    ]
+    inference_logprobs = [
+        torch.zeros(2, dtype=torch.float32),
+        torch.zeros(4, dtype=torch.float32),
+    ]
+    advantages = [
+        torch.ones(2, dtype=torch.float32),
+        torch.full((4,), 2.0, dtype=torch.float32),
+    ]
+    loss_mask = [
+        torch.ones(2, dtype=torch.bool),
+        torch.ones(4, dtype=torch.bool),
+    ]
+    normalization_weights = [
+        torch.full((2,), 0.5, dtype=torch.float32),
+        torch.full((4,), 0.25, dtype=torch.float32),
+    ]
+    rl_loss_fn = setup_rl_loss_fn(DefaultLossConfig(dppo_mask_high=10.0, dppo_mask_low=10.0, kl_tau=0.0))
+    kwargs = dict(
+        trainer_logprobs=trainer_logprobs,
+        inference_logprobs=inference_logprobs,
+        ref_logprobs=None,
+        advantages=advantages,
+        loss_mask=loss_mask,
+        rl_weights=None,
+        ce_weights=None,
+        ref_kl_weights=None,
+        rl_loss_fn=rl_loss_fn,
+        ce_scale=1,
+        ref_kl_scale=1,
+    )
+
+    token_mean, _ = compute_loss(rl_scale=6, **kwargs)
+    rollout_mean, _ = compute_loss(
+        rl_scale=2,
+        rl_normalization_weights=normalization_weights,
+        **kwargs,
+    )
+
+    assert torch.isclose(token_mean, torch.tensor(-10 / 6, device=token_mean.device))
+    assert torch.isclose(rollout_mean, torch.tensor(-1.5, device=rollout_mean.device))
+
+
 def test_disjoint_components_in_one_sequence():
     """ECHO/OPD-shaped sequence: rl, ce, and ref_kl on disjoint token sets."""
     n = 12

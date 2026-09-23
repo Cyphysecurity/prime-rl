@@ -445,6 +445,20 @@ class RLConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_policy_synchronized_eval_weight_broadcast(self):
+        eval_config = self.orchestrator.eval
+        if (
+            eval_config is not None
+            and eval_config.trigger_on_policy_update
+            and self.orchestrator.weight_broadcast.type != "filesystem"
+        ):
+            raise ValueError(
+                "orchestrator.eval.trigger_on_policy_update requires "
+                "weight_broadcast.type='filesystem' so the final policy is published for evaluation"
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_eplb_requires_quantized_weight_transfer(self):
         if self.inference is None or not self.inference.enable_eplb:
             return self

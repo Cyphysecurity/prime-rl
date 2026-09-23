@@ -28,6 +28,7 @@ def make_training_example():
         temperature: float = 1.0,
         ce_weights: list[float] | None = None,
         rl_weights: list[float] | None = None,
+        rl_normalization_weights: list[float] | None = None,
         env_name: str = "test-env",
     ) -> TrainingSample:
         return TrainingSample(
@@ -39,6 +40,7 @@ def make_training_example():
             env_name=env_name,
             ce_weights=ce_weights,
             rl_weights=rl_weights,
+            rl_normalization_weights=rl_normalization_weights,
         )
 
     return _make_training_example
@@ -277,12 +279,55 @@ def test_prepare_batch_packs_different_temperatures(make_training_example):
 
 
 def test_prepare_sample_propagates_weight_streams(make_training_example):
-    example = make_training_example(ce_weights=[0.0, 0.0, 1.0, 1.0], rl_weights=[0.0, 0.0, 0.0, 0.0])
+    example = make_training_example(
+        ce_weights=[0.0, 0.0, 1.0, 1.0],
+        rl_weights=[0.0, 0.0, 0.0, 0.0],
+        rl_normalization_weights=[0.0, 0.0, 0.5, 0.5],
+    )
 
     micro_batch = prepare_sample(example, seq_len=16)
 
     assert micro_batch.ce_weights == [0.0, 0.0, 1.0, 1.0]
     assert micro_batch.rl_weights == [0.0, 0.0, 0.0, 0.0]
+    assert micro_batch.rl_normalization_weights == [0.0, 0.0, 0.5, 0.5]
+
+
+def test_prepare_batch_renormalizes_rollout_members_after_truncation():
+    first_branch = TrainingSample(
+        token_ids=[1, 2, 3, 4, 5, 6],
+        mask=[False, True, True, True, True, True],
+        logprobs=[0.0, -0.1, -0.1, -0.1, -0.1, -0.1],
+        temperatures=[1.0] * 6,
+        advantages=[0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        env_name="test-env",
+        rl_normalization_weights=[0.0] + [1 / 7] * 5,
+        loss_normalization_id="rollout-a",
+    )
+    second_branch = TrainingSample(
+        token_ids=[7, 8, 9],
+        mask=[False, True, True],
+        logprobs=[0.0, -0.1, -0.1],
+        temperatures=[1.0] * 3,
+        advantages=[0.0, 1.0, 1.0],
+        env_name="test-env",
+        rl_normalization_weights=[0.0, 1 / 7, 1 / 7],
+        loss_normalization_id="rollout-a",
+    )
+
+    batches = prepare_batch(
+        rollouts=[first_branch, second_branch],
+        seq_len=4,
+        num_train_workers=1,
+        idxs=[0, 0],
+        num_loras=1,
+        bin_cost=build_bin_cost(None),
+    )
+
+    retained_weights = [
+        weight for batch in _flatten_batches(batches) for weight in batch.rl_normalization_weights if weight != 0.0
+    ]
+    assert retained_weights == pytest.approx([1 / 5] * 5)
+    assert sum(retained_weights) == pytest.approx(1.0)
 
 
 def test_prepare_sample_uniform_rl_keeps_streams_none(make_training_example):
@@ -291,6 +336,9 @@ def test_prepare_sample_uniform_rl_keeps_streams_none(make_training_example):
     assert micro_batch.rl_weights is None
     assert micro_batch.ce_weights is None
     assert micro_batch.ref_kl_weights is None
+    assert micro_batch.rl_normalization_weights is None
+    assert micro_batch.ce_normalization_weights is None
+    assert micro_batch.ref_kl_normalization_weights is None
 
 
 @pytest.mark.parametrize("streams_on_longer", [True, False])
@@ -309,6 +357,7 @@ def test_prepare_batch_packs_mixed_components(make_training_example, streams_on_
         env_name="test-env",
         ce_weights=[0.0, 0.0, 0.0, 1.0, 1.0, 1.0] if streams_on_longer else None,
         rl_weights=[0.0] * 6 if streams_on_longer else None,
+        rl_normalization_weights=[0.0, 0.0, 0.0, 1 / 3, 1 / 3, 1 / 3],
     )
     shorter = make_training_example(
         ce_weights=None if streams_on_longer else [0.0, 0.0, 1.0, 1.0],
@@ -335,6 +384,7 @@ def test_prepare_batch_packs_mixed_components(make_training_example, streams_on_
     else:
         assert batch.rl_weights == [1.0] * 6 + [0.0] * 4
         assert batch.ce_weights == [0.0] * 6 + [0.0, 0.0, 1.0, 1.0]
+    assert batch.rl_normalization_weights == [0.0, 0.0, 0.0, 1 / 3, 1 / 3, 1 / 3] + [1.0] * 4
 
 
 @pytest.mark.parametrize("refs_on_longer", [True, False])

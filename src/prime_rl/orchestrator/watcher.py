@@ -1,6 +1,6 @@
-"""WeightWatcher: polls the broadcast dir, advances ``Policy``, notifies
-observers (dispatcher → off-policy cancel). Standalone async task; the
-orchestrator's barrier bounds the in-flight lead."""
+"""WeightWatcher: polls the broadcast dir, advances ``Policy``, and notifies
+ordered observers. Standalone async task; the orchestrator's barrier bounds
+the in-flight lead."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from prime_rl.trainer.rl.broadcast.nixl.model_express import ModelExpressSession
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.client import InferencePool
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import get_broadcast_dir, get_step_path, wait_for_path
+from prime_rl.utils.pathing import get_broadcast_dir, get_stable_ckpt_steps, get_step_path, wait_for_path
 from prime_rl.utils.utils import get_latest_ckpt_step
 
 
@@ -75,7 +75,12 @@ class WeightWatcher:
             self.task = None
 
     def compute_next_ckpt_step(self) -> int:
-        """Return the next policy version exposed by the configured transport."""
+        """Return the next policy version exposed by the configured transport.
+
+        Policy-synchronized filesystem eval consumes stable versions in order
+        so an interval checkpoint cannot be skipped when multiple broadcasts
+        appear between polls.
+        """
         if self.model_express is not None:
             if self.config.max_steps is not None and self.ckpt_step >= self.config.max_steps - 2:
                 return self.ckpt_step
@@ -84,6 +89,10 @@ class WeightWatcher:
             return self.ckpt_step + 1
 
         broadcast_dir = get_broadcast_dir(self.config.output_dir)
+        eval_config = getattr(self.config, "eval", None)
+        if eval_config is not None and getattr(eval_config, "trigger_on_policy_update", False):
+            future_steps = [step for step in get_stable_ckpt_steps(broadcast_dir) if step > self.ckpt_step]
+            return min(future_steps, default=self.policy.version)
         latest_ckpt_step = get_latest_ckpt_step(broadcast_dir) or 0
         return max(self.policy.version, latest_ckpt_step)
 

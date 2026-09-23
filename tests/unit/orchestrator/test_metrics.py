@@ -21,6 +21,7 @@ def mk(
     has_error: bool = False,
     error_type: str = "error",
     stop_condition: str | None = None,
+    info: dict | None = None,
     metrics: dict | None = None,
     rewards: dict | None = None,
     env_name: str = "env",
@@ -29,6 +30,8 @@ def mk(
     is_trainable: bool = True,
     is_filtered: bool = False,
     filter_results: dict | None = None,
+    advantages: list[float] | None = None,
+    task_idx: int = 0,
     setup: float = 0.0,
     generation: float = 0.0,
     generation_model: float = 0.0,
@@ -50,6 +53,7 @@ def mk(
         has_error=has_error,
         last_error=SimpleNamespace(type=error_type) if has_error else None,
         stop_condition=stop_condition,
+        info=info or {},
         metrics=metrics or {},
         env_name=env_name,
         group_id=group_id,
@@ -57,6 +61,8 @@ def mk(
         is_trainable=is_trainable,
         is_filtered=is_filtered,
         filter_results=filter_results or {},
+        advantages=advantages,
+        task=SimpleNamespace(data=SimpleNamespace(idx=task_idx)),
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
             generation=SimpleNamespace(
@@ -179,6 +185,41 @@ def test_train_only_metrics_absent_from_eval():
     assert not any("is_trainable" in k or "is_filtered" in k or "/filters/" in k for k in eval_out)
 
 
+def test_zero_advantage_group_metrics_and_task_diagnostics():
+    rollouts = [
+        mk(reward=0.0, group_id="zero", task_idx=7, advantages=[1e-10, -1e-10]),
+        mk(reward=0.0, group_id="zero", task_idx=7, advantages=[0.0, 0.0]),
+        mk(reward=2.0, group_id="constant", task_idx=8, advantages=[0.0]),
+        mk(reward=2.0, group_id="constant", task_idx=8, advantages=[0.0]),
+        mk(reward=1.0, group_id="collapse", task_idx=11, advantages=[0.0]),
+        mk(reward=0.0, group_id="collapse", task_idx=11, advantages=[0.0]),
+        mk(reward=1.0, group_id="mixed", task_idx=9, advantages=[0.5]),
+        mk(reward=0.0, group_id="mixed", task_idx=9, advantages=[-0.5]),
+        mk(reward=1.0, env_name="other", group_id="zero", task_idx=7, advantages=[0.5]),
+        mk(reward=0.0, env_name="other", group_id="zero", task_idx=7, advantages=[-0.5]),
+        mk(reward=0.0, group_id="opd", task_idx=10, advantages=None),
+    ]
+    metrics = TrainRollouts(rollouts).metrics
+    diagnostics = metrics.zero_advantage_group_diagnostics()
+    assert diagnostics == [
+        {"env_name": "env", "task_idx": 7, "group_id": "zero", "reason": "all_zero_reward"},
+        {
+            "env_name": "env",
+            "task_idx": 8,
+            "group_id": "constant",
+            "reason": "constant_nonzero_reward",
+        },
+        {"env_name": "env", "task_idx": 11, "group_id": "collapse", "reason": "credit_collapse"},
+    ]
+    out = metrics.to_wandb(prefix="train/agg", subset="all")
+    assert out["train/agg/all/zero_advantage_groups/count"] == 3
+    assert out["train/agg/all/zero_advantage_groups/scored_count"] == 5
+    assert out["train/agg/all/zero_advantage_groups/rate"] == pytest.approx(3 / 5)
+    assert out["train/agg/all/zero_advantage_groups/reason/all_zero_reward/count"] == 1
+    assert out["train/agg/all/zero_advantage_groups/reason/constant_nonzero_reward/count"] == 1
+    assert out["train/agg/all/zero_advantage_groups/reason/credit_collapse/count"] == 1
+
+
 def test_eval_avg_at_k_and_pass_k():
     binary = EvalRollouts([mk(reward=1.0, group_id="g0"), mk(reward=0.0, group_id="g0")])
     eff = binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective")
@@ -190,6 +231,38 @@ def test_eval_avg_at_k_and_pass_k():
     assert not any("pass@" in k or "pass^" in k for k in all_out)  # pass@k effective-only
     non_binary = EvalRollouts([mk(reward=0.5, group_id="g0"), mk(reward=1.0, group_id="g0")])
     assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
+
+
+@pytest.mark.parametrize("censor_source", ["framework", "explicit_info", "metric"])
+def test_eval_effective_excludes_context_limit_and_timeout_censoring(censor_source):
+    valid = [mk(reward=15 / 13, group_id=f"g{i}") for i in range(13)]
+    context_limited = [
+        mk(
+            reward=0.0,
+            group_id=f"g{i}",
+            is_truncated=True,
+            stop_condition="prompt_too_long",
+        )
+        for i in (13, 14)
+    ]
+    legacy_timeout = mk(
+        reward=0.0,
+        group_id="g15",
+        stop_condition="timeout_reached",
+    )
+    if censor_source != "framework":
+        legacy_timeout.stop_condition = "has_final_env_response"
+        if censor_source == "explicit_info":
+            legacy_timeout.info["training_censor"] = {"scoring_status": "censored", "reason": "test_timeout"}
+        else:
+            legacy_timeout.metrics["censored_reward"] = 1.0
+    rollouts = EvalRollouts(valid + context_limited + [legacy_timeout])
+
+    assert rollouts.metrics.reward.mean() == pytest.approx(0.9375)
+    assert len(rollouts.effective) == 13
+    assert rollouts.effective.metrics.reward.mean() == pytest.approx(15 / 13)
+    assert rollouts.effective.group_size == rollouts.group_size
+    assert len(EvalRollouts([valid[0], mk(trainable=False)]).effective) == 1
 
 
 def test_compute_pass_metrics_matches_closed_form():

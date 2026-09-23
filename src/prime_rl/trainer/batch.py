@@ -7,10 +7,18 @@ import numpy as np
 from prime_rl.trainer.utils import balanced_partition
 from prime_rl.transport.types import EncodedTensor, MicroBatch, RoutedExperts, TrainingSample
 
-# Backfill value per component weight stream when a packed sample doesn't
-# carry it: absent rl means weight 1.0 on the loss mask, absent ce/ref_kl
-# means no component (weight 0.0).
-STREAM_FILL = {"rl_weights": 1.0, "ce_weights": 0.0, "ref_kl_weights": 0.0}
+# Backfill value per component stream when a packed sample doesn't carry it.
+# Absent component weights mean rl weight 1.0 on the loss mask and no
+# ce/ref_kl component. Absent normalization weights mean token averaging, so
+# every active component member has normalization weight 1.0.
+STREAM_FILL = {
+    "rl_weights": 1.0,
+    "ce_weights": 0.0,
+    "ref_kl_weights": 0.0,
+    "rl_normalization_weights": 1.0,
+    "ce_normalization_weights": 1.0,
+    "ref_kl_normalization_weights": 1.0,
+}
 
 
 def _copy_routed_experts(routed_experts: RoutedExperts) -> RoutedExperts:
@@ -132,6 +140,21 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
     rl_weights = list(training_example.rl_weights) if training_example.rl_weights is not None else None
     ce_weights = list(training_example.ce_weights) if training_example.ce_weights is not None else None
     ref_kl_weights = list(training_example.ref_kl_weights) if training_example.ref_kl_weights is not None else None
+    rl_normalization_weights = (
+        list(training_example.rl_normalization_weights)
+        if training_example.rl_normalization_weights is not None
+        else None
+    )
+    ce_normalization_weights = (
+        list(training_example.ce_normalization_weights)
+        if training_example.ce_normalization_weights is not None
+        else None
+    )
+    ref_kl_normalization_weights = (
+        list(training_example.ref_kl_normalization_weights)
+        if training_example.ref_kl_normalization_weights is not None
+        else None
+    )
     position_ids = list(range(len(input_ids)))
     mm_token_type_ids = training_example.mm_token_type_ids
     mm_kwargs = training_example.mm_kwargs
@@ -168,6 +191,12 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
             ce_weights = ce_weights[:cut]
         if ref_kl_weights is not None:
             ref_kl_weights = ref_kl_weights[:cut]
+        if rl_normalization_weights is not None:
+            rl_normalization_weights = rl_normalization_weights[:cut]
+        if ce_normalization_weights is not None:
+            ce_normalization_weights = ce_normalization_weights[:cut]
+        if ref_kl_normalization_weights is not None:
+            ref_kl_normalization_weights = ref_kl_normalization_weights[:cut]
         if routed_experts is not None:
             routed_experts = _slice_routed_experts(routed_experts, cut)
         if mm_token_type_ids is not None:
@@ -190,6 +219,9 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         ("rl_weights", rl_weights),
         ("ce_weights", ce_weights),
         ("ref_kl_weights", ref_kl_weights),
+        ("rl_normalization_weights", rl_normalization_weights),
+        ("ce_normalization_weights", ce_normalization_weights),
+        ("ref_kl_normalization_weights", ref_kl_normalization_weights),
     ):
         if stream is not None:
             assert len(stream) == len(input_ids), f"{stream_name}: {len(stream)}"
@@ -218,8 +250,44 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         rl_weights=rl_weights,
         ce_weights=ce_weights,
         ref_kl_weights=ref_kl_weights,
+        rl_normalization_weights=rl_normalization_weights,
+        ce_normalization_weights=ce_normalization_weights,
+        ref_kl_normalization_weights=ref_kl_normalization_weights,
         seq_lens=[len(input_ids)],
     )
+
+
+def _renormalize_truncated_rollouts(
+    prepared_samples: list[tuple[TrainingSample, MicroBatch]],
+) -> None:
+    """Restore one normalization unit over each truncated rollout's survivors."""
+    groups: dict[str, list[tuple[TrainingSample, MicroBatch]]] = {}
+    for training_sample, micro_batch in prepared_samples:
+        normalization_id = training_sample.loss_normalization_id
+        if normalization_id is not None:
+            groups.setdefault(normalization_id, []).append((training_sample, micro_batch))
+
+    fields = (
+        "rl_normalization_weights",
+        "ce_normalization_weights",
+        "ref_kl_normalization_weights",
+    )
+    for group in groups.values():
+        if not any(len(training.token_ids) > len(prepared.input_ids) for training, prepared in group):
+            continue
+        for field in fields:
+            streams = [getattr(prepared, field) for _training, prepared in group]
+            member_count = sum(sum(weight != 0.0 for weight in stream) for stream in streams if stream is not None)
+            if member_count == 0:
+                continue
+            member_weight = 1.0 / member_count
+            for (_training, prepared), stream in zip(group, streams, strict=True):
+                if stream is not None:
+                    setattr(
+                        prepared,
+                        field,
+                        [member_weight if weight != 0.0 else 0.0 for weight in stream],
+                    )
 
 
 def _is_multimodal_sample(sample: MicroBatch) -> bool:
@@ -388,6 +456,9 @@ def _materialize_bin(bin_content: _MicroBatchBin, num_loras: int) -> MicroBatch:
         rl_weights=streams["rl_weights"],
         ce_weights=streams["ce_weights"],
         ref_kl_weights=streams["ref_kl_weights"],
+        rl_normalization_weights=streams["rl_normalization_weights"],
+        ce_normalization_weights=streams["ce_normalization_weights"],
+        ref_kl_normalization_weights=streams["ref_kl_normalization_weights"],
         seq_lens=seq_lens,
     )
 
@@ -534,6 +605,9 @@ def _assert_token_arrays_aligned(micro_batch: MicroBatch) -> None:
         "rl_weights",
         "ce_weights",
         "ref_kl_weights",
+        "rl_normalization_weights",
+        "ce_normalization_weights",
+        "ref_kl_normalization_weights",
         "mm_token_type_ids",
     )
     for name in per_token_fields:
@@ -561,6 +635,9 @@ def _make_dummy_batch(source: MicroBatch) -> MicroBatch:
     dummy.rl_weights = None
     dummy.ce_weights = None
     dummy.ref_kl_weights = None
+    dummy.rl_normalization_weights = None
+    dummy.ce_normalization_weights = None
+    dummy.ref_kl_normalization_weights = None
     return dummy
 
 
@@ -591,7 +668,9 @@ def prepare_batch(
     a text-only batch, the all-gather will hang. We separate micro batches by modality
     and distribute them so that at each step index, all ranks see the same modality.
     """
-    all_samples = [(idx, prepare_sample(rollout, seq_len)) for idx, rollout in zip(idxs, rollouts)]
+    prepared_samples = [(rollout, prepare_sample(rollout, seq_len)) for rollout in rollouts]
+    _renormalize_truncated_rollouts(prepared_samples)
+    all_samples = [(idx, prepared) for idx, (_rollout, prepared) in zip(idxs, prepared_samples, strict=True)]
 
     micro_batches = packed_samples_into_micro_bs(all_samples, seq_len, num_loras, num_train_workers, bin_cost)
     micro_batches = [pad_micro_batch(micro_batch, pad_to_multiple_of) for micro_batch in micro_batches]

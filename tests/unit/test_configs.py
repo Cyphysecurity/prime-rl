@@ -210,6 +210,63 @@ def test_env_algo_overrides_top_level():
         )
 
 
+def test_grpo_reference_anchor_roundtrips():
+    config = OrchestratorConfig.model_validate(
+        {
+            "algo": {
+                "type": "grpo",
+                "advantage_normalization": "std",
+                "advantage_max_abs": 2.0,
+                "loss_normalization": "rollout",
+                "reference_anchor": {
+                    "weight": 0.05,
+                    "teacher": {
+                        "name": "org/sft-warm-start",
+                        "base_url": ["http://reference:8001/v1"],
+                    },
+                },
+            }
+        }
+    )
+    reloaded = OrchestratorConfig.model_validate(config.model_dump(exclude_none=True))
+    assert reloaded.algo.type == "grpo"
+    assert reloaded.algo.advantage_normalization == "std"
+    assert reloaded.algo.advantage_max_abs == 2.0
+    assert reloaded.algo.loss_normalization == "rollout"
+    assert reloaded.algo.reference_anchor is not None
+    assert reloaded.algo.reference_anchor.weight == 0.05
+    assert reloaded.algo.reference_anchor.teacher.name == "org/sft-warm-start"
+
+
+def test_adaptive_task_sampling_roundtrips_on_train_environment():
+    config = OrchestratorConfig.model_validate(
+        {
+            "train": {
+                "source": [
+                    {
+                        "legacy": {"id": "legacy-env"},
+                        "adaptive_task_sampling": {
+                            "metadata_path": "/data/task-metadata.jsonl",
+                            "uniform_floor": 0.25,
+                            "min_samples_per_task": 2,
+                        },
+                    }
+                ]
+            }
+        }
+    )
+
+    sampling = config.train.source[0].adaptive_task_sampling
+    assert sampling is not None
+    assert sampling.metadata_path == Path("/data/task-metadata.jsonl")
+    assert sampling.uniform_floor == 0.25
+    assert sampling.min_samples_per_task == 2
+    assert (
+        OrchestratorConfig.model_validate(config.model_dump(exclude_none=True)).train.source[0].adaptive_task_sampling
+        == sampling
+    )
+
+
 def test_trainer_enable_token_export_cli_flag():
     assert not cli(TrainerConfig, args=[]).enable_token_export
     assert cli(TrainerConfig, args=["--enable-token-export"]).enable_token_export
@@ -303,6 +360,52 @@ def test_trainer_rejects_vlm_cp_with_ring():
 
     with pytest.raises(ValidationError, match="cp_style='ulysses'"):
         TrainerConfig.model_validate(config)
+
+
+def test_orchestrator_max_train_groups_is_optional_positive_and_roundtrips():
+    default_config = OrchestratorConfig()
+    assert default_config.max_train_groups is None
+    assert "max_train_groups" not in default_config.model_dump(exclude_none=True)
+
+    config = OrchestratorConfig.model_validate({"max_train_groups": 1})
+    assert config.max_train_groups == 1
+
+    dumped = config.model_dump(exclude_none=True)
+    assert dumped["max_train_groups"] == 1
+
+    reloaded = OrchestratorConfig.model_validate(dumped)
+    assert reloaded.max_train_groups == 1
+
+    with pytest.raises(ValidationError, match="max_train_groups"):
+        OrchestratorConfig.model_validate({"max_train_groups": 0})
+
+
+def test_orchestrator_per_batch_group_cap_is_optional_positive_and_roundtrips():
+    default_config = OrchestratorConfig()
+    assert default_config.max_train_groups_per_batch is None
+
+    config = OrchestratorConfig.model_validate({"max_train_groups_per_batch": 16})
+    dumped = config.model_dump(exclude_none=True)
+    assert dumped["max_train_groups_per_batch"] == 16
+    assert OrchestratorConfig.model_validate(dumped).max_train_groups_per_batch == 16
+
+    with pytest.raises(ValidationError, match="max_train_groups_per_batch"):
+        OrchestratorConfig.model_validate({"max_train_groups_per_batch": 0})
+
+
+def test_policy_update_eval_requires_filesystem_weight_broadcast():
+    config = {
+        "renderer": {"name": "default"},
+        "eval": {
+            "trigger_on_policy_update": True,
+            "source": [{"legacy": {"id": "dummy-eval"}}],
+        },
+    }
+    parsed = OrchestratorConfig.model_validate(config)
+    assert parsed.eval is not None and parsed.eval.trigger_on_policy_update is True
+
+    with pytest.raises(ValidationError, match="trigger_on_policy_update requires"):
+        OrchestratorConfig.model_validate(config | {"weight_broadcast": {"type": "nccl"}})
 
 
 def test_selective_activation_checkpointing_requires_custom_impl():
@@ -581,6 +684,14 @@ def test_sft_renderer_auto_accepts_prime_qwen_model():
 def test_sft_rejects_default_renderer_for_real_data():
     with pytest.raises(ValidationError, match="requires a typed renderer"):
         SFTConfig.model_validate({"renderer": {"name": "default"}})
+
+    config = SFTConfig.model_validate(
+        {
+            "tokenizer": {"name": "/local/explicit-verbatim-checkpoint"},
+            "renderer": {"name": "chatml-verbatim"},
+        }
+    )
+    assert config.renderer.name == "chatml-verbatim"
 
 
 def test_sft_allows_unused_default_renderer_for_fake_data():

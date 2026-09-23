@@ -7,7 +7,7 @@ from renderers import Qwen3VLRendererConfig
 from prime_rl.orchestrator.utils import setup_policy_inference_pool
 
 
-def test_setup_policy_inference_pool_uses_renderer_when_enabled():
+def test_setup_policy_inference_pool_uses_renderer_for_train_and_eval():
     async def run() -> None:
         tokenizer = object()
         renderer_settings = Qwen3VLRendererConfig()
@@ -42,7 +42,7 @@ def test_setup_policy_inference_pool_uses_renderer_when_enabled():
             config.model.client,
             model_name="policy-model",
             train_client_type="renderer",
-            eval_client_type="openai_chat_completions",
+            eval_client_type="renderer",
             renderer_config=renderer_settings,
             pool_size=None,
         )
@@ -52,9 +52,9 @@ def test_setup_policy_inference_pool_uses_renderer_when_enabled():
 
 def test_setup_policy_inference_pool_keeps_renderer_without_policy_sampling():
     """Frozen-sourced runs (e.g. sft) have no train env sampling from the live
-    policy, but training is renderer-only: the renderer is still built and the
-    pool is wired with the renderer train client. ``any_policy_sourced`` only
-    flips the log line, not the pool setup."""
+    policy, but policy sampling is renderer-only: the renderer is still built
+    and the pool is wired with renderer clients for train and eval.
+    ``any_policy_sourced`` only flips the log line, not the pool setup."""
 
     async def run() -> None:
         tokenizer = object()
@@ -90,7 +90,7 @@ def test_setup_policy_inference_pool_keeps_renderer_without_policy_sampling():
             config.model.client,
             model_name="policy-model",
             train_client_type="renderer",
-            eval_client_type="openai_chat_completions",
+            eval_client_type="renderer",
             renderer_config=renderer_settings,
             pool_size=None,
         )

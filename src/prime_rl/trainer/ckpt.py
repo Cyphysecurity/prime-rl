@@ -28,6 +28,7 @@ from prime_rl.trainer.optim import CPUOffloadOptimizer
 from prime_rl.trainer.runs import Progress, get_multi_run_manager
 from prime_rl.trainer.weights import (
     gather_weights_on_master,
+    get_export_model_config,
     save_state_dict,
 )
 from prime_rl.trainer.world import get_world
@@ -391,11 +392,12 @@ class WeightCheckpointManager:
                 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.distributed")
                 warnings.filterwarnings("ignore", category=UserWarning, module="torch.distributed.*")
 
-                # Save weights
+                # Sharded saving consumes state_dict; infer metadata first.
+                export_config = get_export_model_config(model.config, state_dict)
                 save_state_dict(state_dict, path, self.config.save_format, self.config.save_sharded)
 
                 # Save model config, generation arguments and tokenizer
-                model.config.save_pretrained(path)
+                export_config.save_pretrained(path)
                 if model.generation_config:
                     # training sets use_cache=False which can conflict with
                     # cache_implementation — save with use_cache=True without
@@ -528,8 +530,8 @@ def setup_ckpt_managers(
             ckpt_output_dir,
             ckpt_config.weights,
             lora_config=lora_config,
-            keep_last=ckpt_config.keep_last,
-            keep_interval=ckpt_config.keep_interval,
+            keep_last=ckpt_config.weights.keep_last or ckpt_config.keep_last,
+            keep_interval=ckpt_config.weights.keep_interval or ckpt_config.keep_interval,
             resume_step=ckpt_config.resume_step,
         )
     else:

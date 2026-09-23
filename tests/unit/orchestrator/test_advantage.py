@@ -145,9 +145,12 @@ def _scalar(rollout: Rollout) -> float:
     return rollout.advantages[mask.index(True)]
 
 
-def _grpo(group: list[Rollout], length_penalty=None) -> list[float]:
+def _grpo(group: list[Rollout], length_penalty=None, **config_kwargs) -> list[float]:
     """Drive ``GRPOAlgorithm.score_group`` and read back each per-rollout scalar."""
-    algo = GRPOAlgorithm(GRPOAlgoConfig(length_penalty=length_penalty), policy_pool=None)
+    algo = GRPOAlgorithm(
+        GRPOAlgoConfig(length_penalty=length_penalty, **config_kwargs),
+        policy_pool=None,
+    )
     asyncio.run(algo.score_group(group))
     return [_scalar(rollout) for rollout in group]
 
@@ -173,6 +176,74 @@ def test_grpo_plain_mean():
 def test_grpo_singleton_group_is_zero():
     # A group of size 1 has reward == mean, so its advantage is 0.
     assert _grpo([_build_rollout(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
+
+
+def test_grpo_std_normalization_and_shared_bound():
+    group = _make_group(rewards=[1.0, 0.0, 0.0, 0.0])
+    standardized = _grpo(group, advantage_normalization="std")
+    assert standardized == pytest.approx([3**0.5, -((1 / 3) ** 0.5), -((1 / 3) ** 0.5), -((1 / 3) ** 0.5)])
+    assert sum(standardized) == pytest.approx(0.0, abs=1e-6)
+
+    bounded = _grpo(
+        _make_group(rewards=[1.0, 0.0, 0.0, 0.0]),
+        advantage_normalization="std",
+        advantage_max_abs=1.0,
+    )
+    assert bounded == pytest.approx([1.0, -1 / 3, -1 / 3, -1 / 3])
+    assert max(abs(advantage) for advantage in bounded) <= 1.0
+    assert sum(bounded) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_grpo_std_normalization_keeps_constant_group_zero():
+    assert _grpo(
+        _make_group(rewards=[2.0, 2.0, 2.0]),
+        advantage_normalization="std",
+        advantage_max_abs=1.0,
+    ) == pytest.approx([0.0, 0.0, 0.0])
+
+
+def test_grpo_rollout_loss_normalization_is_opt_in():
+    normalized = _make_group(rewards=[1.0, 0.0], completion_lengths=[2, 5])
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_normalization="rollout"), policy_pool=None)
+    asyncio.run(algo.finalize_group(normalized))
+
+    for rollout in normalized:
+        weights = [weight for sample in rollout.samples for weight in (sample.rl_normalization_weights or [])]
+        assert sum(weights) == pytest.approx(1.0)
+
+    token_weighted = _make_group(rewards=[1.0, 0.0], completion_lengths=[2, 5])
+    default_algo = GRPOAlgorithm(GRPOAlgoConfig(), policy_pool=None)
+    asyncio.run(default_algo.finalize_group(token_weighted))
+    assert all(sample.rl_normalization_weights is None for rollout in token_weighted for sample in rollout.samples)
+
+
+def test_grpo_reference_anchor_shares_rollouts_with_rl_signal():
+    class ReferencePool:
+        async def score(self, token_ids):
+            return [-0.25] * len(token_ids)
+
+    group = _make_group(rewards=[1.0, 0.0])
+    algo = GRPOAlgorithm(
+        GRPOAlgoConfig(
+            reference_anchor={
+                "teacher": {"name": "sft-warm-start", "base_url": ["http://reference:8001/v1"]},
+                "weight": 0.05,
+            }
+        ),
+        policy_pool=None,
+    )
+    algo.reference_pool = ReferencePool()
+    for rollout in group:
+        asyncio.run(algo.finalize_rollout(rollout))
+    asyncio.run(algo.finalize_group(group))
+
+    assert [_scalar(rollout) for rollout in group] == pytest.approx([0.5, -0.5])
+    for rollout in group:
+        sample = rollout.samples[0]
+        assert sample.advantages is not None
+        assert sample.rl_weights is None
+        assert sample.ref_logprobs == [-0.25] * len(sample.token_ids)
+        assert sample.ref_kl_weights == [0.05 if trainable else 0.0 for trainable in sample.mask]
 
 
 def test_max_rl_mean_normalized():
@@ -253,6 +324,19 @@ def test_assign_advantages_zeros_non_trainable():
     rollout = _build_rollout(0.0, sampled_lengths=[1], obs_lengths=[1])
     rollout.assign_advantages(0.7)
     assert rollout.advantages == [0.0, 0.7, 0.0]
+
+
+def test_assign_advantages_excludes_length_finished_turn_but_keeps_later_turn():
+    rollout = _build_rollout(1.0, sampled_lengths=[2, 2], obs_lengths=[1])
+    rollout.calls = [
+        vf.ModelCall(node=1, finish_reason="length"),
+        vf.ModelCall(node=3, finish_reason="stop"),
+    ]
+    rollout.samples = trace_to_samples(rollout, env_name=rollout.env_name)
+
+    assert rollout.samples[0].mask == [False, False, False, False, True, True]
+    rollout.assign_advantages(0.7)
+    assert rollout.advantages == [0.0, 0.0, 0.0, 0.0, 0.7, 0.7]
 
 
 def test_assign_advantages_rejects_misaligned():

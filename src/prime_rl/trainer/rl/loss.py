@@ -97,6 +97,27 @@ def _safe_mean(values: Tensor, mask: Tensor) -> Tensor:
     return values[mask].sum() / denom
 
 
+def _masked_logprobs(inputs: LossInputs) -> tuple[Tensor, Tensor]:
+    return (
+        torch.where(inputs.loss_mask, inputs.trainer_logprobs, 0.0),
+        torch.where(inputs.loss_mask, inputs.inference_logprobs, 0.0),
+    )
+
+
+def _policy_gradient_term(log_importance_ratio: Tensor, signal: Tensor, keep_mask: Tensor) -> Tensor:
+    # Exclude zero/drop contributions before exp: multiplying an overflow by
+    # zero afterwards leaves a NaN loss and a NaN backward path.
+    active = keep_mask & (signal != 0)
+    return torch.where(active, signal, 0.0) * torch.exp(torch.where(active, log_importance_ratio, 0.0))
+
+
+def _weighted_sum(per_token_loss: Tensor, inputs: LossInputs) -> Tensor:
+    selected = per_token_loss[inputs.loss_mask]
+    if inputs.loss_weights is not None:
+        selected = selected * inputs.loss_weights[inputs.loss_mask]
+    return selected.sum()
+
+
 def compute_importance_ratio_and_mismatch_kl(
     trainer_logprobs: Tensor, inference_logprobs: Tensor
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -118,12 +139,11 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     probability decreased too much (trust region violation in the downweight
     direction).
     """
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     advantages = inputs.advantages
     loss_mask = inputs.loss_mask
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -141,12 +161,11 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     keep_mask = loss_mask & ~is_masked
 
     advantages = loss_config.adv_tau * advantages
-    pg_loss = keep_mask * advantages * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + loss_config.kl_tau * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, advantages, keep_mask)
+    per_token_loss = -pg_loss
+    if loss_config.kl_tau:
+        per_token_loss = per_token_loss + loss_config.kl_tau * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     metrics = {
         "masked_mismatch_kl": _safe_mean(mismatch_kl, loss_mask & is_masked),  # all trainable, masked tokens
@@ -165,12 +184,11 @@ def ipo_loss_fn(inputs: LossInputs, loss_config: IPOLossConfig) -> LossOutputs:
     """IPO loss type: a symmetric trust region (mask tokens whose probability
     moved more than ``ipo_threshold`` in absolute terms), policy gradient via
     the importance ratio, and a squared-log-ratio KL regularizer."""
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     advantages = inputs.advantages
     loss_mask = inputs.loss_mask
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -180,12 +198,11 @@ def ipo_loss_fn(inputs: LossInputs, loss_config: IPOLossConfig) -> LossOutputs:
     keep_mask = loss_mask & ~is_masked
 
     advantages = loss_config.adv_tau * advantages
-    pg_loss = keep_mask * advantages * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + loss_config.kl_tau * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, advantages, keep_mask)
+    per_token_loss = -pg_loss
+    if loss_config.kl_tau:
+        per_token_loss = per_token_loss + loss_config.kl_tau * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     metrics = {
         "masked_mismatch_kl": _safe_mean(mismatch_kl, loss_mask & is_masked),  # all trainable, masked tokens
@@ -205,15 +222,15 @@ def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
     inference probability; a squared-log-ratio term regularizes drift. Scalar
     advantages are not read — ref_kl algorithms ship none.
     """
-    trainer_logprobs = inputs.trainer_logprobs
-    inference_logprobs = inputs.inference_logprobs
+    trainer_logprobs, inference_logprobs = _masked_logprobs(inputs)
     ref_logprobs = inputs.ref_logprobs
     loss_mask = inputs.loss_mask
 
     if ref_logprobs is None:
         raise ValueError("ref_kl loss type requires ref_logprobs — use the 'opd' or 'opsd' algorithm.")
+    ref_logprobs = torch.where(loss_mask, ref_logprobs, 0.0)
 
-    log_importance_ratio, importance_ratio, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
+    log_importance_ratio, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(
         trainer_logprobs, inference_logprobs
     )
 
@@ -224,12 +241,9 @@ def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
 
     ref_kl = ref_logprobs - trainer_logprobs
 
-    pg_loss = keep_mask * ref_kl.detach() * importance_ratio
-    kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + 1e-3 * kl_loss
-    if inputs.loss_weights is not None:
-        per_token_loss = per_token_loss * inputs.loss_weights
-    loss = per_token_loss.sum()
+    pg_loss = _policy_gradient_term(log_importance_ratio, ref_kl.detach(), keep_mask)
+    per_token_loss = -pg_loss + 1e-3 * log_importance_ratio.square()
+    loss = _weighted_sum(per_token_loss, inputs)
 
     # Namespaced: the rl loss fn emits same-named trust-region metrics with a
     # different definition, and mixed batches run both fns in one step.
@@ -249,10 +263,7 @@ def ce_loss_fn(inputs: LossInputs) -> LossOutputs:
     trainer_logprobs = inputs.trainer_logprobs
     loss_mask = inputs.loss_mask
 
-    nll = -trainer_logprobs
-    if inputs.loss_weights is not None:
-        nll = nll * inputs.loss_weights
-    loss = nll[loss_mask].sum()
+    loss = _weighted_sum(-trainer_logprobs, inputs)
     metrics = {
         "nll": _safe_mean(-trainer_logprobs, loss_mask),
     }
@@ -292,15 +303,18 @@ def compute_loss(
     ce_weights: list[Float[Tensor, " seq_i"]] | None,
     ref_kl_weights: list[Float[Tensor, " seq_i"]] | None,
     rl_loss_fn: LossFn,
-    rl_scale: int,
-    ce_scale: int,
-    ref_kl_scale: int,
+    rl_scale: float,
+    ce_scale: float,
+    ref_kl_scale: float,
+    rl_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
+    ce_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
+    ref_kl_normalization_weights: list[Float[Tensor, " seq_i"]] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
 
     The loss is a sum of three components, each running over its own per-token
-    weight stream and normalized by its own global token count:
+    weight stream and normalized by its own global normalization mass:
 
     - rl → ``rl_loss_fn`` (built by ``setup_rl_loss_fn``) on
       ``loss_mask & (rl_weights != 0)``; an absent stream means weight 1.0 on
@@ -308,10 +322,12 @@ def compute_loss(
     - ce → ``ce_loss_fn`` (masked NLL) on ``ce_weights != 0``.
     - ref_kl → ``ref_kl_loss_fn`` on ``ref_kl_weights != 0``.
 
-    A weight scales its component's per-token loss; 0.0 removes the token from
-    the component's mask and denominator. Per-component normalization keeps the
-    components from diluting each other: a token only enters the denominator of
-    the components it belongs to.
+    A component weight scales its per-token loss; 0.0 removes the token from
+    the component's mask and denominator. An optional normalization weight
+    independently controls the member's averaging mass. With absent
+    normalization streams every member has mass 1.0 (global token averaging).
+    Reciprocal per-rollout member counts make each rollout contribute one unit
+    of mass even when it spans multiple sequences.
 
     Args:
         trainer_logprobs: Log probabilities for each sequence
@@ -323,9 +339,12 @@ def compute_loss(
         ce_weights: Per-token ce weights for each sequence, or None (no ce component)
         ref_kl_weights: Per-token ref_kl weights for each sequence, or None (no ref_kl component)
         rl_loss_fn: Loss fn for the rl component from setup_rl_loss_fn()
-        rl_scale: Global rl-token count normalizing the rl component
-        ce_scale: Global ce-token count normalizing the ce component
-        ref_kl_scale: Global ref_kl-token count normalizing the ref_kl component
+        rl_scale: Global rl normalization mass
+        ce_scale: Global ce normalization mass
+        ref_kl_scale: Global ref_kl normalization mass
+        rl_normalization_weights: Per-token rl averaging weights, or None (1.0 on members)
+        ce_normalization_weights: Per-token ce averaging weights, or None (1.0 on members)
+        ref_kl_normalization_weights: Per-token ref_kl averaging weights, or None (1.0 on members)
 
     Returns:
         Tuple of (scaled_loss, aggregated_metrics)
@@ -341,6 +360,12 @@ def compute_loss(
         ce_weights = [None] * n
     if ref_kl_weights is None:
         ref_kl_weights = [None] * n
+    if rl_normalization_weights is None:
+        rl_normalization_weights = [None] * n
+    if ce_normalization_weights is None:
+        ce_normalization_weights = [None] * n
+    if ref_kl_normalization_weights is None:
+        ref_kl_normalization_weights = [None] * n
 
     def run_loss_fn(loss_fn: LossFn, inputs: LossInputs) -> Tensor:
         result = loss_fn(inputs)
@@ -352,10 +377,10 @@ def compute_loss(
     # truncated distillation sample, whose stamped streams survive as all-zero
     # prefixes) must still return a backward-able loss so every rank runs
     # backward and FSDP collectives stay in sync.
-    rl_loss = trainer_logprobs[0].sum() * 0.0
+    rl_loss = trainer_logprobs[0][:0].sum()
     ce_loss = 0.0
     ref_kl_loss = 0.0
-    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w in zip(
+    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, rl_norm, ce_norm, ref_kl_norm in zip(
         trainer_logprobs,
         inference_logprobs,
         ref_logprobs,
@@ -364,6 +389,9 @@ def compute_loss(
         rl_weights,
         ce_weights,
         ref_kl_weights,
+        rl_normalization_weights,
+        ce_normalization_weights,
+        ref_kl_normalization_weights,
     ):
 
         def make_inputs(component_mask: Bool[Tensor, " seq"], weights: Float[Tensor, " seq"] | None) -> LossInputs:
@@ -376,20 +404,33 @@ def compute_loss(
                 loss_weights=weights,
             )
 
+        def combine_weights(
+            component_weights: Float[Tensor, " seq"] | None,
+            normalization_weights: Float[Tensor, " seq"] | None,
+        ) -> Float[Tensor, " seq"] | None:
+            if normalization_weights is None:
+                return component_weights
+            if component_weights is None:
+                return normalization_weights
+            return component_weights * normalization_weights
+
         if rl_w is None:
-            rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(mask, None))
+            rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(mask, combine_weights(None, rl_norm)))
         else:
             rl_mask = mask & (rl_w != 0)
             if bool(rl_mask.any()):
-                rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(rl_mask, rl_w))
+                rl_loss = rl_loss + run_loss_fn(rl_loss_fn, make_inputs(rl_mask, combine_weights(rl_w, rl_norm)))
         if ce_w is not None:
             ce_mask = ce_w != 0
             if bool(ce_mask.any()):
-                ce_loss = ce_loss + run_loss_fn(ce_loss_fn, make_inputs(ce_mask, ce_w))
+                ce_loss = ce_loss + run_loss_fn(ce_loss_fn, make_inputs(ce_mask, combine_weights(ce_w, ce_norm)))
         if ref_kl_w is not None:
             ref_kl_mask = ref_kl_w != 0
             if bool(ref_kl_mask.any()):
-                ref_kl_loss = ref_kl_loss + run_loss_fn(ref_kl_loss_fn, make_inputs(ref_kl_mask, ref_kl_w))
+                ref_kl_loss = ref_kl_loss + run_loss_fn(
+                    ref_kl_loss_fn,
+                    make_inputs(ref_kl_mask, combine_weights(ref_kl_w, ref_kl_norm)),
+                )
 
     scaled_loss = rl_loss / rl_scale + ce_loss / ce_scale + ref_kl_loss / ref_kl_scale
 

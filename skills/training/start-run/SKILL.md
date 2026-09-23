@@ -7,6 +7,14 @@ description: How to launch prime-rl training runs — the `rl`, `sft`, and `infe
 
 All entrypoints run via `uv run <command>` and accept TOML configs via `@ path/to.toml` plus CLI overrides.
 
+For this fork, initialize submodules and apply both dependency patches documented
+in [`patches/README.md`](../../../patches/README.md) before `uv sync` or launching
+SU training. The renderer patch supplies fixed generation prefixes and
+`chatml-verbatim`; the verifier patch propagates cancellation and preserves
+resolved rollout outcomes. Verify each patch reverse-applies cleanly at its pinned
+base. Configure train/eval entries under `source` and concurrency with
+`max_inflight_episodes`.
+
 ## Config system at a glance
 
 [`pydantic-config`](https://github.com/PrimeIntellect-ai/pydantic-config) — Pydantic-based TOML + CLI loader. Highlights (see the `configs` skill for full mechanics):
@@ -92,3 +100,23 @@ curl http://localhost:8000/v1/chat/completions \
 - `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
 - `configs/debug/` — minimal debug configs
 - `examples/` — full example configs (e.g. `reverse-text/`)
+
+## Frozen-policy prompt likelihood audits
+
+Use an isolated inference service, explicit idle GPUs, and separate HTTP/RPC ports
+for teacher-forced comparisons alongside a live run. Feed identical saved token
+IDs and scoring masks to both frozen policies; preserve the sampling temperature,
+precision, source version, and scoring configuration.
+
+Prompt log probabilities materialize full-vocabulary logits during prefill, so a
+KV reservation suitable for generation can exhaust memory during scoring. Leave
+additional memory headroom and bound `vllm_extra.max_num_batched_tokens`. A tested
+35B/four-H100 scoring setup uses `gpu_memory_utilization = 0.50`,
+`max_num_batched_tokens = 1024`, `max_num_seqs = 1`, and disabled prefix caching.
+Validate a real prompt-logprob request before treating startup as a passed check;
+do not change optimization or reduction dtypes to solve this memory issue.
+
+Include a repeated identical input as a numerical control. Report teacher-forced
+likelihood changes separately from on-policy KL and interactive success rates.
+Retain failed attempts in distinct output namespaces and terminate only the
+inference process group launched for the diagnostic.

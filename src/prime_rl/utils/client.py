@@ -124,15 +124,22 @@ class StaticInferencePool:
         renderer_config: RendererConfig | None = None,
         pool_size: int | None = None,
     ):
-        renderer_model_name = model_name if train_client_type == "renderer" else None
+        train_renderer_model_name = model_name if train_client_type == "renderer" else None
+        eval_renderer_model_name = model_name if eval_client_type == "renderer" else None
         self._train_clients = setup_clients(
             client_config,
             client_type=train_client_type,
             renderer_config=renderer_config,
-            renderer_model_name=renderer_model_name,
+            renderer_model_name=train_renderer_model_name,
             pool_size=pool_size,
         )
-        self._eval_clients = setup_clients(client_config, client_type=eval_client_type)
+        self._eval_clients = setup_clients(
+            client_config,
+            client_type=eval_client_type,
+            renderer_config=renderer_config,
+            renderer_model_name=eval_renderer_model_name,
+            pool_size=pool_size,
+        )
         self._admin_clients = setup_admin_clients(client_config)
         # When admin URLs bypass a router, also health-check the client-facing
         # (router) endpoint - it only starts serving once its workers are healthy.

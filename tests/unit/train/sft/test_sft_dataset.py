@@ -1,3 +1,4 @@
+import logging
 from collections import Counter
 
 import pytest
@@ -8,6 +9,7 @@ from renderers.base import MultiModalData, PlaceholderRange, RenderedTokens, Ren
 from transformers import AutoTokenizer
 
 import prime_rl.trainer.sft.data as sft_data
+from prime_rl.configs.sft import LossMaskConfig
 from prime_rl.trainer.sft.data import CatDataset, SFTDataset, _drop_null_fields
 from prime_rl.trainer.utils import print_sample
 
@@ -31,6 +33,84 @@ class _DummyRenderer:
 
     def get_stop_token_ids(self):
         return [_STOP_TOKEN_ID]
+
+
+class _FullChatRenderer(_DummyRenderer):
+    def __init__(self, next_message_stop=False):
+        self.next_message_stop = next_message_stop
+
+    def render(self, messages, **kwargs):
+        ids, owners, sampled, body = [_BOS_TOKEN_ID], [-1], [False], [False]
+        for index, message in enumerate(messages):
+            if self.next_message_stop and index and messages[index - 1]["role"] == "assistant":
+                ids.append(_STOP_TOKEN_ID)
+                owners.append(index)
+                sampled.append(True)
+                body.append(False)
+            tokens = _sample_token_ids(message["content"])
+            ids.extend(tokens)
+            owners.extend([index] * len(tokens))
+            sampled.extend([message["role"] == "assistant"] * len(tokens))
+            body.extend([True] * len(tokens))
+            if not self.next_message_stop and message["role"] == "assistant":
+                ids.append(_STOP_TOKEN_ID)
+                owners.append(index)
+                sampled.append(True)
+                body.append(False)
+        return RenderedTokens(token_ids=ids, message_indices=owners, sampled_mask=sampled, is_content=body)
+
+
+def _process_chat_row(row, *, train_user=False, next_message_stop=False):
+    # Exercise the pure renderer/shift/mask path without a loader, CUDA, or a tokenizer download.
+    processor = SFTDataset.__new__(SFTDataset)
+    processor.renderer = _FullChatRenderer(next_message_stop)
+    processor.loss_mask_config = LossMaskConfig(user=train_user)
+    processor.seq_len = 1024
+    processor.multimodal = False
+    processor.logger = logging.getLogger("sft-mask-test")
+    return processor._process(row)
+
+
+@pytest.mark.parametrize("layout", ["split", "messages", "null_messages"])
+@pytest.mark.parametrize("train_user", [False, True])
+@pytest.mark.parametrize("next_message_stop", [False, True])
+def test_prompt_completion_loss_boundary(layout, train_user, next_message_stop):
+    prompt = [
+        {"role": "user", "content": "P_USER"},
+        {"role": "assistant", "content": "P_ASSISTANT"},
+        {"role": "user", "content": "P_REVIEW"},
+    ]
+    completion = [
+        {"role": "assistant", "content": "T_ONE"},
+        {"role": "user", "content": "T_USER"},
+        {"role": "assistant", "content": "T_TWO"},
+    ]
+    row = {"prompt": prompt, "completion": completion}
+    if layout != "split":
+        row["messages"] = prompt + completion if layout == "messages" else None
+    sample = _process_chat_row(row, train_user=train_user, next_message_stop=next_message_stop)
+    trainable = [token for token, mask in zip(sample["target_ids"], sample["loss_mask"]) if mask]
+    actual = "".join(chr(token - 2) for token in trainable if token > _STOP_TOKEN_ID)
+    supervised = prompt + completion if layout == "messages" else completion
+    expected = "".join(message["content"] for message in supervised if message["role"] == "assistant" or train_user)
+    assert actual == expected
+    assert trainable.count(_STOP_TOKEN_ID) == (3 if layout == "messages" else 2)
+    whole_chat = _process_chat_row(
+        {"messages": prompt + completion}, train_user=train_user, next_message_stop=next_message_stop
+    )
+    assert sample["input_ids"] == whole_chat["input_ids"]
+    assert sample["target_ids"] == whole_chat["target_ids"]
+
+
+def test_prompt_completion_boundary_does_not_train_a_prompt_owned_stop():
+    prompt = [{"role": "user", "content": "P_USER"}, {"role": "assistant", "content": "P_ASSISTANT"}]
+    completion = [{"role": "user", "content": "T_USER"}, {"role": "assistant", "content": "T_ASSISTANT"}]
+    sample = _process_chat_row({"prompt": prompt, "completion": completion}, train_user=True, next_message_stop=True)
+    trainable = [token for token, mask in zip(sample["target_ids"], sample["loss_mask"]) if mask]
+    assert trainable.count(_STOP_TOKEN_ID) == 1
+    assert "".join(chr(token - 2) for token in trainable if token > _STOP_TOKEN_ID) == "T_USERT_ASSISTANT"
+    with pytest.raises(ValueError, match="non-empty completion"):
+        _process_chat_row({"prompt": prompt, "completion": []})
 
 
 @pytest.fixture(scope="module")
@@ -74,11 +154,10 @@ def test_init_sft_dataset(build_dummy_dataset, dummy_renderer):
     assert sft_dataset is not None
 
 
-def test_raise_error_if_no_prompt_and_completion(build_dummy_dataset):
+def test_raise_error_if_no_prompt_and_completion(build_dummy_dataset, dummy_renderer):
     """Tests that an error is raised if no supported SFT message fields are provided."""
     dataset = Dataset.from_list([{"text": "a0"}])
-    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
-    sft_dataset = SFTDataset(dataset, create_renderer(tokenizer))
+    sft_dataset = SFTDataset(dataset, dummy_renderer)
     with pytest.raises(ValueError):
         next(iter(sft_dataset))
 

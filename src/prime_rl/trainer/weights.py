@@ -1,5 +1,6 @@
 import json
 import warnings
+from copy import deepcopy
 from pathlib import Path
 from typing import Literal, cast
 
@@ -10,6 +11,7 @@ from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.distributed.checkpoint.state_dict import _get_fqns as get_fqns
 from torch.distributed.tensor import DTensor
+from transformers import PretrainedConfig
 from transformers.utils import (
     ADAPTER_SAFE_WEIGHTS_NAME,
     ADAPTER_WEIGHTS_NAME,
@@ -23,6 +25,27 @@ from prime_rl.trainer.lora import (
     clean_lora_state_dict,
 )
 from prime_rl.utils.logger import get_logger
+
+
+def get_export_model_config(config: PretrainedConfig, state_dict: dict[str, Tensor]) -> PretrainedConfig:
+    """Copy serving metadata, correcting unambiguous floating-weight dtypes."""
+    export_config = deepcopy(config)
+    floating_dtypes = {value.dtype for value in state_dict.values() if value.is_floating_point()}
+    if len(floating_dtypes) != 1:
+        return export_config
+    dtype = next(iter(floating_dtypes))
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        return export_config
+
+    def set_dtype(component: PretrainedConfig) -> None:
+        component.dtype = dtype
+        for name in component.sub_configs:
+            child = getattr(component, name, None)
+            if isinstance(child, PretrainedConfig):
+                set_dtype(child)
+
+    set_dtype(export_config)
+    return export_config
 
 
 def load_state_dict_keys(save_dir: Path) -> list[str]:

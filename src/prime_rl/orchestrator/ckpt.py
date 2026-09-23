@@ -1,4 +1,4 @@
-"""Checkpoint manager for ``Progress``. Layout:
+"""Checkpoint manager for orchestrator progress and task-source state. Layout:
 ``<output_dir>/checkpoints/step_N/orchestrator/progress.pt``."""
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class CheckpointManager:
     def get_ckpt_path(self, step: int) -> Path:
         return get_step_path(self.ckpt_dir, step) / "orchestrator"
 
-    def save(self, progress: Progress, step: int) -> None:
+    def save(self, progress: Progress, step: int, *, train_source_state: dict[str, object]) -> None:
         ckpt_path = self.get_ckpt_path(step)
         ckpt_path.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
@@ -35,7 +35,7 @@ class CheckpointManager:
         fd, tmp_name = tempfile.mkstemp(dir=ckpt_path, prefix="progress.pt.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                torch.save({"progress": progress}, f)
+                torch.save({"progress": progress, "train_source": train_source_state}, f)
             os.replace(tmp_name, ckpt_path / "progress.pt")
         except BaseException:
             with contextlib.suppress(OSError):
@@ -45,23 +45,26 @@ class CheckpointManager:
             f"Orchestrator checkpoint saved to {ckpt_path} in {format_time(time.perf_counter() - start)}"
         )
 
-    def load(self, progress: Progress, step: int) -> None:
+    def load(self, progress: Progress, step: int) -> dict[str, object] | None:
         ckpt_path = self.get_ckpt_path(step)
         state_file = ckpt_path / "progress.pt"
         if not state_file.exists():
             raise FileNotFoundError(f"Orchestrator checkpoint not found at {state_file}")
         get_logger().debug(f"Loading checkpoint from {state_file}")
         start = time.perf_counter()
+        with open(state_file, "rb") as f:
+            state = torch.load(f, weights_only=False)
         if self.config.skip_progress:
             get_logger().info("Skipping progress loading from checkpoint")
         else:
-            with open(state_file, "rb") as f:
-                state = torch.load(f, weights_only=False)
             saved: Progress = state["progress"]
             for key, value in asdict(saved).items():
                 if hasattr(progress, key):
                     setattr(progress, key, value)
         get_logger().debug(f"Orchestrator checkpoint loaded in {format_time(time.perf_counter() - start)}")
+        # ``None`` identifies checkpoints created before task-source state was
+        # added. The orchestrator rejects those for a schedule-safe resume.
+        return state.get("train_source")
 
 
 def setup_ckpt_manager(output_dir: Path, config: CheckpointConfig | None) -> CheckpointManager | None:

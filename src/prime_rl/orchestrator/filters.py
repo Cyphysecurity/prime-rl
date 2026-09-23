@@ -110,6 +110,49 @@ class ZeroAdvantageFilter:
         return FilterResult(detected=False)
 
 
+@dataclass
+class CensoredRolloutFilter:
+    """Flags rollouts whose outcome is unknown because generation stopped at
+    a framework resource limit.
+
+    This filter is special: the train sink applies it before GRPO computes the
+    group baseline. Otherwise the framework's placeholder reward (usually
+    zero) would still alter every completed rollout's advantage even if the
+    truncated rollout itself were removed later.
+    """
+
+    name: str
+    enforce: bool = True
+    before_group_scoring: bool = True
+
+    def check(self, rollout: Rollout) -> FilterResult:
+        return FilterResult(detected=is_censored_rollout(rollout))
+
+
+def is_censored_rollout(rollout: Rollout) -> bool:
+    """Whether a rollout ended without an observed task outcome.
+
+    Framework timeout markers are censored independently of
+    ``Trace.is_truncated``. Explicit environment censoring takes
+    precedence over a final-response marker or a resolved generation limit:
+    neither makes a later infrastructure failure an observed task outcome.
+    This predicate is shared by training's pre-baseline filter and evaluation's
+    effective-result view so the two paths cannot disagree about censoring.
+    """
+    info = rollout.info or {}
+    training_censor = info.get("training_censor")
+    infrastructure_censor = info.get("infrastructure_censor")
+    explicit_censor = (isinstance(training_censor, dict) and training_censor.get("scoring_status") == "censored") or (
+        isinstance(infrastructure_censor, dict) and infrastructure_censor.get("outcome_known") is False
+    )
+    return (
+        explicit_censor
+        or rollout.metrics.get("censored_reward") == 1.0
+        or rollout.is_truncated
+        or rollout.stop_condition in ("timeout_reached", "harness_timeout")
+    )
+
+
 def setup_filter(config: FilterConfig, vocab_size: int) -> RolloutFilter:
     """Create a RolloutFilter from a filter config."""
     if config.type == "gibberish":
@@ -131,6 +174,11 @@ def setup_filter(config: FilterConfig, vocab_size: int) -> RolloutFilter:
             name="zero_advantage",
             enforce=config.enforce,
         )
+    elif config.type == "censored_rollout":
+        return CensoredRolloutFilter(
+            name="censored_rollout",
+            enforce=config.enforce,
+        )
     raise ValueError(f"Unknown filter type: {config.type}")
 
 
@@ -150,10 +198,11 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
     """Flag ``Rollout``\\ s in place with per-filter detection + drop decision.
 
     Each rollout's ``filter_results`` dict records per-filter detection bools;
-    ``is_filtered`` is True iff an enforcing filter detected it. First matching
-    filter wins per rollout (no double-counting). Reward and trajectory tokens
-    are left untouched so the rollout can still contribute to baseline
-    calculations and metric aggregation.
+    ``is_filtered`` is True iff an enforcing filter detected it. Every filter
+    runs independently so monitoring detections remain visible when another
+    filter enforces the drop. Reward and trajectory tokens are left untouched
+    so the rollout can still contribute to baseline calculations and metric
+    aggregation.
     """
     for rollout in rollouts:
         rollout.filter_results = {f.name: False for f in filters}
@@ -169,4 +218,3 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
                 rollout.filter_results[filt.name] = True
                 if filt.enforce:
                     rollout.is_filtered = True
-                break

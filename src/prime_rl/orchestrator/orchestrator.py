@@ -122,6 +122,8 @@ class Orchestrator:
     last_batch_at: float | None
     consecutive_empty_batches: int
     eval_triggered_at: dict[tuple[str, int], float]
+    policy_eval_pending: set[tuple[str, int]]
+    policy_eval_completed: asyncio.Event
     ckpt_manager: CheckpointManager | None
     component_tasks: list[asyncio.Task]
 
@@ -175,6 +177,11 @@ class Orchestrator:
         self.last_batch_at = None
         # Trigger timestamps so eval success logs can report epoch duration
         self.eval_triggered_at = {}
+        # In policy-synchronized eval mode, every fired environment must
+        # finish before the watcher may install the next policy.
+        self.policy_eval_pending = set()
+        self.policy_eval_completed = asyncio.Event()
+        self.policy_eval_completed.set()
         self.consecutive_empty_batches = 0
         self.gate_closed_at = None
         # Pulsed by the version hooks so a held ship can re-check ``policy.version``
@@ -343,8 +350,9 @@ class Orchestrator:
 
         self.lora_name = config.model.lora.name if config.model.lora else None
 
+        train_source_state: dict[str, object] | None = None
         if self.resume_step is not None and self.ckpt_manager is not None:
-            self.ckpt_manager.load(self.progress, step=self.resume_step)
+            train_source_state = self.ckpt_manager.load(self.progress, step=self.resume_step)
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
@@ -385,6 +393,17 @@ class Orchestrator:
             self.policy.version = sync_version
 
         self.train_source = TrainSource(self.train_envs, seed=42)
+        if self.resume_step is not None:
+            if train_source_state is None:
+                raise RuntimeError(
+                    "The orchestrator checkpoint predates persisted TrainSource state; refusing to resume because "
+                    "the seeded task schedule would restart and repeat tasks. Start a fresh run or use a checkpoint "
+                    "written by this Prime-RL version."
+                )
+            self.train_source.load_state_dict(train_source_state)
+            get_logger().info(
+                f"Restored train task schedule after {self.train_source.num_examples_yielded} admitted group(s)"
+            )
         self.eval_source: EvalSource | None = (
             EvalSource(
                 self.eval_envs,
@@ -406,6 +425,8 @@ class Orchestrator:
             policy_pool=self.policy_inference,
             policy=self.policy,
             max_inflight_episodes=config.max_inflight_episodes,
+            max_train_groups=config.max_train_groups,
+            max_train_groups_per_batch=config.max_train_groups_per_batch,
             tasks_per_minute=config.tasks_per_minute,
             max_off_policy_steps=config.max_off_policy_steps,
         )
@@ -418,13 +439,17 @@ class Orchestrator:
             token_batch_size=config.token_batch_size,
             pre_filters=pre_filters,
             post_filters=post_filters,
+            group_observer=self.train_source.observe_group,
         )
         self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
         self.watcher = WeightWatcher(
             config,
             policy=self.policy,
             inference=self.policy_inference,
-            observers=[self.dispatcher, self],
+            # The orchestrator may hold an update for a policy-synchronized
+            # eval. Drain stale train work only after that hold, immediately
+            # before the engines pause and install the new policy.
+            observers=[self, self.dispatcher],
             lora_name=self.lora_name,
             ckpt_step=self.policy.version,
             model_express=self.model_express,
@@ -473,9 +498,14 @@ class Orchestrator:
             asyncio.create_task(self.watcher.start(), name="watcher"),
         ]
 
-        # Base-model eval (policy v0) — fires before any train rollouts, logged at the first
-        # step, unless ``eval.skip_first_step=True`` (or this is a resume)
-        self.maybe_trigger_eval(self.progress.step)
+        # Base-model eval (policy v0) — fires before any train rollouts unless
+        # ``eval.skip_first_step=True``. A resumed run never repeats its startup
+        # policy; subsequent updates trigger any still-owed interval evals.
+        if self.resume_step is None or not self.policy_synchronized_eval:
+            # Policy-synchronized evals are stored under the actual policy
+            # version rather than the next trainer batch number.
+            initial_eval_step = self.policy.version if self.policy_synchronized_eval else self.progress.step
+            self.maybe_trigger_eval(initial_eval_step)
 
         # Anchor step-time clock so the first step measures startup → first batch
         self.last_batch_at = time.perf_counter()
@@ -500,7 +530,11 @@ class Orchestrator:
             if self.ckpt_manager is not None and self.progress.step > 1:
                 self.progress.step -= 1
                 get_logger().info("Writing final checkpoint")
-                self.ckpt_manager.save(self.progress, step=self.progress.step)
+                self.ckpt_manager.save(
+                    self.progress,
+                    step=self.progress.step,
+                    train_source_state=self.train_source.state_dict(),
+                )
             await self.stop()
             if clean_exit:
                 get_logger().success("Orchestrator finished.")
@@ -508,12 +542,32 @@ class Orchestrator:
                 get_logger().warning("Orchestrator cleanup complete (forced).")
             trim_process_memory()
 
+    def _raise_if_train_admission_exhausted(self) -> None:
+        if self.draining or not self.dispatcher.train_admission_exhausted_and_drained:
+            return
+
+        max_steps = self.config.max_steps
+        if max_steps is not None and self.progress.step > max_steps:
+            return
+
+        current, target, unit = self.train_sink.batch_progress()
+        max_steps_label = max_steps if max_steps is not None else "infinite"
+        raise RuntimeError(
+            "Train group admission exhausted before the requested training run completed: "
+            f"lifetime groups={self.dispatcher.train_groups_admitted}/"
+            f"{self.dispatcher.max_train_groups or 'unlimited'}; "
+            f"current-batch groups={self.dispatcher.train_groups_admitted_this_batch}/"
+            f"{self.dispatcher.max_train_groups_per_batch or 'unlimited'}; "
+            f"batch {current}/{target} {unit}; "
+            f"step {self.progress.step}, max_steps={max_steps_label}."
+        )
+
     async def main_loop(self) -> None:
         """Consume episodes (``list[Rollout]``) from the dispatcher and route them
         to the train / eval sink. Both sinks return a finalized batch (or
         ``None``) from ``add()``; we just dispatch on the result."""
         while not self.stopped.is_set():
-            if self.draining and self.dispatcher.is_idle:
+            if self.draining and not self.waiting_for_final_policy_eval and self.dispatcher.is_idle:
                 get_logger().info("Pipeline drained, exiting main loop")
                 self.stopped.set()
                 break
@@ -521,6 +575,7 @@ class Orchestrator:
             try:
                 episode: list[Rollout] = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=0.5)
             except asyncio.TimeoutError:
+                self._raise_if_train_admission_exhausted()
                 continue
 
             # Every completed rollout — errored, filtered, or never batched — lands in the
@@ -578,13 +633,7 @@ class Orchestrator:
         self.last_batch_at = now
 
         if config.max_steps is not None and step > config.max_steps:
-            self.draining = True
-            self.dispatcher.disable_train_scheduling()
-            n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
-            get_logger().info(
-                f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); "
-                f"any in-flight evals will complete)"
-            )
+            await self.begin_draining()
             return
 
         if not batch.samples:
@@ -601,6 +650,7 @@ class Orchestrator:
                 )
             return
         self.consecutive_empty_batches = 0
+        self.dispatcher.on_train_batch_shipped()
         effective = batch.rollouts.effective
         n_trainable = sum(1 for r in effective if r.is_trainable)
         if effective and n_trainable / len(effective) <= 0.1:
@@ -638,8 +688,8 @@ class Orchestrator:
             if self.train_envs.get(r.env_name).sampler.samples_from_live_policy:
                 r.off_policy_steps = (step - 1) - r.policy_version
 
-        # The effective (clean, trained-on) subset lands in the per-step ``effective`` trace file
-        # at ship time; the full arrival window already streamed into ``all`` on arrival.
+        # The effective (clean, trained-on) cohort lands in the per-step ``effective`` trace file
+        # at ship time; every completed trace already streamed into ``all`` on arrival.
         # to_record drops the per-node training tensors — they're for training, not the rollout
         # record, and can't round-trip json (raw numpy bytes).
         records = [r.to_record() for r in effective]
@@ -653,16 +703,22 @@ class Orchestrator:
         trim_process_memory()
 
         # Rollout metrics over the {agg,<env>} × {all,effective} matrix. ``batch.rollouts`` is the
-        # full arrival window (errored + filtered included); ``.effective`` is the clean subset.
+        # shipment window (accumulated drops + this clean cohort); ``.effective`` is the cohort.
         metrics: dict[str, float] = {}
         for subset, pool in (("all", batch.rollouts), ("effective", effective)):
             metrics |= pool.metrics.to_wandb(prefix="train/agg", subset=subset)
             for env_name, env_pool in pool.by_env().items():
                 metrics |= env_pool.metrics.to_wandb(prefix=f"train/{env_name}", subset=subset)
+        for diagnostic in batch.rollouts.metrics.zero_advantage_group_diagnostics():
+            get_logger().info(
+                "Zero-advantage group | "
+                f"env={diagnostic['env_name']} task_idx={diagnostic['task_idx']} "
+                f"group_id={diagnostic['group_id']} reason={diagnostic['reason']}"
+            )
 
         # Progress / timing / env-share / pre-filter accounting (assembled here, not in the metrics
-        # objects). ``num_tokens`` is over the full arrival window; the input/output breakdown is over
-        # the effective (shipped) subset, summing the same ``vf.Trace`` token properties the metric
+        # objects). ``num_tokens`` is over the shipment window; the input/output breakdown is over
+        # the effective (shipped) cohort, summing the same ``vf.Trace`` token properties the metric
         # matrix reports.
         num_tokens = sum(r.num_total_tokens for r in batch.rollouts)
         num_input = sum(r.num_input_tokens for r in effective)
@@ -683,6 +739,25 @@ class Orchestrator:
             "time/wait_for_policy": self.wait_for_policy_time,
             "step": step,
         }
+        rl_advantage_tokens = 0
+        zero_advantage_tokens = 0
+        for sample in batch.samples:
+            advantages = getattr(sample, "advantages", None)
+            if advantages is None:
+                continue
+            rl_weights = getattr(sample, "rl_weights", None)
+            for idx, (is_sampled, advantage) in enumerate(zip(sample.mask, advantages, strict=True)):
+                has_rl_credit = is_sampled and (rl_weights is None or rl_weights[idx] != 0.0)
+                if not has_rl_credit:
+                    continue
+                rl_advantage_tokens += 1
+                zero_advantage_tokens += advantage == 0.0
+        metrics["batch/rl_advantage_tokens"] = float(rl_advantage_tokens)
+        metrics["batch/zero_advantage_tokens"] = float(zero_advantage_tokens)
+        metrics["batch/zero_advantage_token_rate"] = (
+            zero_advantage_tokens / rl_advantage_tokens if rl_advantage_tokens else 0.0
+        )
+        metrics |= self.train_source.exposure_metrics()
         for env_name, env_pool in batch.rollouts.by_env().items():
             metrics[f"batch/{env_name}"] = len(env_pool) / len(batch.rollouts)
         if self.train_sink.pre_filter_seen > 0:
@@ -720,17 +795,52 @@ class Orchestrator:
         self.log_train_batch(batch, step=step, step_time=step_time)
 
         self.train_sink.reset_pre_filter_stats()
-        self.maybe_trigger_eval(self.progress.step)
+        if not self.policy_synchronized_eval:
+            self.maybe_trigger_eval(self.progress.step)
+        if config.max_steps is not None and step >= config.max_steps:
+            await self.begin_draining()
         trim_process_memory()
 
-    def maybe_trigger_eval(self, step: int) -> None:
+    async def begin_draining(self) -> None:
+        """Stop train dispatch and cancel speculative work at the step limit."""
+        if self.draining:
+            return
+        self.draining = True
+        self.dispatcher.disable_train_scheduling()
+        n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
+        get_logger().info(
+            f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); any in-flight evals will complete)"
+        )
+
+    @property
+    def policy_synchronized_eval(self) -> bool:
+        eval_config = getattr(self.config, "eval", None)
+        return bool(eval_config is not None and getattr(eval_config, "trigger_on_policy_update", False))
+
+    @property
+    def waiting_for_final_policy_eval(self) -> bool:
+        """Whether drain mode still owes the final published-policy eval."""
+        if not self.policy_synchronized_eval:
+            return False
+        max_steps = self.config.max_steps
+        return max_steps is not None and (self.policy.version < max_steps or bool(self.policy_eval_pending))
+
+    def maybe_trigger_eval(self, step: int, *, force: bool = False) -> None:
         """Fire eligible eval epochs and flip to ``PREFER_EVAL`` if anything
         fires. No-op when eval is not configured."""
         if self.eval_source is None:
             return
-        fired = self.eval_source.trigger(step)
+        if self.policy_synchronized_eval and self.policy_eval_pending:
+            raise RuntimeError(
+                "Cannot trigger a policy-synchronized eval while another policy eval is still pending: "
+                f"{sorted(self.policy_eval_pending)}"
+            )
+        fired = self.eval_source.trigger(step, force=force)
         if not fired:
             return
+        if self.policy_synchronized_eval:
+            self.policy_eval_pending = {(env_name, step) for env_name in fired}
+            self.policy_eval_completed.clear()
         reason = f"eval was triggered at step {step}"
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=reason)
         now = time.perf_counter()
@@ -742,6 +852,13 @@ class Orchestrator:
             for env_name in fired
         )
         get_logger().info(f"Starting evals in {', '.join(fired)} ({total_rollouts} total rollouts)")
+
+    def mark_policy_eval_complete(self, env_name: str, step: int) -> None:
+        if not self.policy_synchronized_eval:
+            return
+        self.policy_eval_pending.discard((env_name, step))
+        if not self.policy_eval_pending:
+            self.policy_eval_completed.set()
 
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:
         """Pipeline view for the orchestrator's ``PeriodicLogger``. Returns
@@ -851,7 +968,20 @@ class Orchestrator:
         monitor.log_eval_samples, monitor.log)."""
         if not batch.rollouts:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no rollouts returned, skipping log")
+            self.mark_policy_eval_complete(batch.env_name, batch.step)
             return
+
+        policy_versions = {r.policy_version for r in batch.rollouts}
+        if self.policy_synchronized_eval and policy_versions != {batch.step}:
+            raise RuntimeError(
+                f"Policy-synchronized eval {batch.env_name} step {batch.step} expected only policy "
+                f"v{batch.step}, got {sorted(policy_versions)}"
+            )
+        policy_version = min(policy_versions)
+        if len(policy_versions) > 1:
+            get_logger().warning(
+                f"Eval {batch.env_name} step {batch.step} had mixed policy versions: {sorted(policy_versions)}"
+            )
 
         # The non-errored subset lands in the per-step ``effective`` trace file on epoch
         # completion (multiple eval envs share the step file — each epoch appends its cohort
@@ -862,12 +992,6 @@ class Orchestrator:
             save_rollouts, records, get_trace_path(self.config.output_dir, batch.step, "eval", "effective")
         )
         self.monitor.log_eval_samples(batch.rollouts, env_name=batch.env_name, step=batch.step)
-        policy_versions = {r.policy_version for r in batch.rollouts}
-        policy_version = min(policy_versions)
-        if len(policy_versions) > 1:
-            get_logger().warning(
-                f"Eval {batch.env_name} step {batch.step} had mixed policy versions: {sorted(policy_versions)}"
-            )
         # Rollout metrics over {all,effective} (eval batches are per-env, so no `agg` axis).
         # ``effective`` = non-errored; pass@k / pass^k only over the effective set.
         rollouts = batch.rollouts
@@ -890,6 +1014,7 @@ class Orchestrator:
             f"Turns {eff.num_turns.mean():.1f} | Branches {eff.num_branches.mean():.1f} | "
             f"Error {full.has_error.mean():.1%} | Truncation {eff.is_truncated.mean():.1%}"
         )
+        self.mark_policy_eval_complete(batch.env_name, batch.step)
 
     async def maybe_save_ckpt(self, step: int) -> float:
         """Checkpoint the step just shipped if it's an interval boundary. Returns
@@ -904,7 +1029,16 @@ class Orchestrator:
             return 0.0
         get_logger().info(f"Saving checkpoint at step {step}")
         t = time.perf_counter()
-        await asyncio.to_thread(self.ckpt_manager.save, self.progress, step)
+        # Snapshot on the event-loop thread. The dispatcher can continue after
+        # the next await, so handing the save thread live mutable source state
+        # would race with task admission and reshuffling.
+        train_source_state = self.train_source.state_dict()
+        await asyncio.to_thread(
+            self.ckpt_manager.save,
+            self.progress,
+            step,
+            train_source_state=train_source_state,
+        )
         return time.perf_counter() - t
 
     def update_dispatch_gate(self) -> None:
@@ -941,17 +1075,25 @@ class Orchestrator:
 
     async def on_version_pending(self, step: int) -> None:
         """``VersionObserver`` hook, fired at publish confirmation (pre-apply):
-        ``policy.version`` already carries the new version, so wake a held ship."""
+        hold synchronized updates until the prior eval finishes, then wake any
+        ship waiting for the newly published policy version."""
+        if self.policy_synchronized_eval and self.policy_eval_pending:
+            get_logger().info(f"Holding policy v{step} update until evals {sorted(self.policy_eval_pending)} complete")
+            await self.policy_eval_completed.wait()
         if self.model_express is not None:
             await asyncio.to_thread(self.model_express.set_status, p2p_pb2.SOURCE_STATUS_READY)
         self.version_advanced.set()
 
     async def on_new_version(self, step: int) -> None:
         """``VersionObserver`` hook: the weight update completed;
-        re-evaluate the dispatch gate (may resume if the trainer caught up)."""
+        re-evaluate the dispatch gate and trigger an eval tied to the live
+        policy version when configured."""
         if self.model_express is not None:
             await asyncio.to_thread(self.model_express.set_status, p2p_pb2.SOURCE_STATUS_INITIALIZING)
         self.update_dispatch_gate()
+        if self.policy_synchronized_eval:
+            is_final = self.config.max_steps is not None and step >= self.config.max_steps
+            self.maybe_trigger_eval(step, force=is_final)
 
     async def stop(self) -> None:
         """Bounded best-effort teardown of all components. Has a global

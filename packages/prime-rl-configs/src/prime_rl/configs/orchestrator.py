@@ -77,6 +77,47 @@ class TrainSamplingConfig(BaseConfig):
         return args
 
 
+class AdaptiveTaskSamplingConfig(BaseConfig):
+    """Feedback-driven sampling for a finite taskset.
+
+    The sampler first gives every task ``min_samples_per_task`` exposures,
+    then mixes a uniform coverage draw with an adaptive app/difficulty-stratified
+    draw. Outcome statistics are updated only from scoreable groups.
+    """
+
+    metadata_path: Path | None = None
+    """JSONL task metadata for legacy environments, in dataset-index order.
+    Each row must contain ``task_idx``, ``app``, and ``difficulty``. Native v1
+    tasksets carry those fields in their task data and do not need a sidecar."""
+
+    uniform_floor: float = Field(0.2, ge=0.0, le=1.0)
+    """Probability of a task-uniform draw after initial coverage."""
+
+    min_samples_per_task: int = Field(1, ge=1)
+    """Minimum sampled groups per task before adaptive re-sampling begins."""
+
+    reward_variance_weight: float = Field(0.45, ge=0.0)
+    """Weight on observed within-group reward variance."""
+
+    nonzero_rate_weight: float = Field(0.30, ge=0.0)
+    """Weight on the observed nonzero-reward rate."""
+
+    approval_rate_weight: float = Field(0.15, ge=0.0)
+    """Weight on the environment's ``approved`` rollout metric."""
+
+    staleness_weight: float = Field(0.10, ge=0.0)
+    """Weight on time since the task was last sampled."""
+
+    @model_validator(mode="after")
+    def validate_adaptive_weights(self):
+        if (
+            self.reward_variance_weight + self.nonzero_rate_weight + self.approval_rate_weight + self.staleness_weight
+            <= 0
+        ):
+            raise ValueError("adaptive task sampling needs at least one positive priority weight")
+        return self
+
+
 class EvalSamplingConfig(BaseConfig):
     temperature: float | None = Field(None, ge=0, le=2.0)
     """Sampling temperature. None defers to the inference server default."""
@@ -225,6 +266,16 @@ class TrainSourceConfig(EnvConfig):
     """Rollouts generated per example for GRPO group-relative advantages.
     Inherits from ``orchestrator.group_size`` when unset."""
 
+    shuffle_tasks: bool = True
+    """Shuffle a finite taskset at startup and between epochs. Disable only
+    when the environment deliberately exposes a deterministic curriculum order;
+    that order is checkpointed and restored exactly like a shuffled schedule."""
+
+    adaptive_task_sampling: AdaptiveTaskSamplingConfig | None = None
+    """Optional checkpointed feedback sampler for this finite environment.
+    It supersedes sequential/shuffled cursor traversal while retaining an
+    explicit task-uniform coverage floor."""
+
     algo: AlgoConfig | None = None
     """Training algorithm for this env. Inherits from the top-level
     ``orchestrator.algo`` when unset; set ``type`` (and its params) to give
@@ -295,6 +346,13 @@ class EvalConfig(BaseConfig):
     skip_first_step: bool = False
     """If True, skip the startup eval that otherwise runs before any
     train rollouts."""
+
+    trigger_on_policy_update: bool = False
+    """Trigger eval intervals from live policy versions after their weights
+    have been applied, rather than from trainer-batch admission. The
+    orchestrator also holds the next weight update until the active eval
+    finishes and, for finite runs, evaluates the final policy even when it is
+    off interval. This mode requires filesystem weight broadcast."""
 
     @model_validator(mode="after")
     def resolve_env_defaults(self):
@@ -394,8 +452,18 @@ class ZeroAdvantageFilterConfig(BaseConfig):
     """When True, skip detected rollouts entirely so they are not sent to the trainer. When False, only track detection metrics."""
 
 
+class CensoredRolloutFilterConfig(BaseConfig):
+    type: Literal["censored_rollout"] = "censored_rollout"
+
+    enforce: bool = True
+    """When True, exclude resource-truncated rollouts before group-relative
+    advantages are calculated. A timeout or context/length limit does not
+    establish a behavioral reward, so treating its placeholder zero as a
+    failure would create false negative credit."""
+
+
 FilterConfig: TypeAlias = Annotated[
-    GibberishFilterConfig | RepetitionFilterConfig | ZeroAdvantageFilterConfig,
+    GibberishFilterConfig | RepetitionFilterConfig | ZeroAdvantageFilterConfig | CensoredRolloutFilterConfig,
     Field(discriminator="type"),
 ]
 
@@ -463,9 +531,10 @@ class OrchestratorConfig(BaseConfig):
 
     renderer: RendererConfig = AutoRendererConfig()
     """Typed renderer config (``renderers.RendererConfig`` discriminated union), required —
-    training is renderer-only. Defaults to ``"auto"``, which resolves from
-    ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``. RL/OPD roll out through the renderer
-    client; SFT uses it to backfill tokens for its chat-completions teacher."""
+    live-policy sampling is renderer-only for both training and evaluation. Defaults to
+    ``"auto"``, which resolves from ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``.
+    RL/OPD and eval roll out through renderer clients; SFT uses it to backfill tokens for its
+    chat-completions teacher."""
 
     pool_size: int | None = Field(None, ge=1)
     """Number of renderer slots shared across concurrent rollouts. Bump
@@ -493,8 +562,9 @@ class OrchestratorConfig(BaseConfig):
         RepetitionFilterConfig(),
         ZeroAdvantageFilterConfig(),
     ]
-    """Filters applied *after* a batch has been assembled. Each filter annotates each rollout;
-    rollouts flagged by an enforcing filter are still recorded but not shipped to the trainer."""
+    """Filters evaluated after each group is finalized and before its survivors enter the batch.
+    Each filter annotates every rollout; enforcing matches remain in traces and metrics but do not
+    consume trainer-bound rollout or token budget."""
 
     log: LogConfig = LogConfig()
 
@@ -540,6 +610,16 @@ class OrchestratorConfig(BaseConfig):
 
     max_inflight_episodes: int | None = Field(None, ge=1)
     """Maximum number of episodes kept in-flight — one episode is one agent run at a time, whatever the env's agents are. Required for token-based batching. With ``batch_size`` set, defaults to ``batch_size * oversampling_factor`` (or ``batch_size`` when ``oversampling_factor`` is unset)."""
+
+    max_train_groups: int | None = Field(None, ge=1)
+    """Per-orchestrator-process lifetime cap on fresh training groups. ``None`` is unlimited. Evaluation groups do not count."""
+
+    max_train_groups_per_batch: int | None = Field(None, ge=1)
+    """Maximum fresh training groups admitted while assembling one trainer
+    batch. ``None`` is unlimited. This is a fail-fast retry budget for runs
+    that replace filtered/invalid rollouts: if the effective batch is still
+    incomplete after the cap drains, the orchestrator stops instead of
+    collecting forever. The counter resets after each non-empty batch ships."""
 
     group_size: int = Field(1, ge=1)
     """Output sequences returned per example during training."""
@@ -723,6 +803,15 @@ class OrchestratorConfig(BaseConfig):
             if self.prime_monitor:
                 self.prime_monitor.log_extras = None
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_policy_synchronized_eval(self):
+        if self.eval is not None and self.eval.trigger_on_policy_update and self.weight_broadcast.type != "filesystem":
+            raise ValueError(
+                "orchestrator.eval.trigger_on_policy_update requires "
+                "orchestrator.weight_broadcast.type='filesystem' so the final policy is published for evaluation"
+            )
         return self
 
     @model_validator(mode="after")

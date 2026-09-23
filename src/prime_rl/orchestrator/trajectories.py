@@ -69,17 +69,27 @@ def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExp
 def iter_trainable_branches(trace: vf.Trace) -> Iterator[tuple[vf.Branch, list[bool]]]:
     """Yield each branch that yields a training sample, with its trainable-token mask.
 
-    The mask is `branch.sampled_mask` except that a sampled node shared by several branches
-    (a mid-trajectory fork) is trainable only in the first branch containing it; later
-    branches carry its tokens as context (mask False). Branches left with no trainable
-    tokens are skipped, so consumers pairing branches with `trace_to_samples` output
-    (e.g. echo's observation weighting) must filter through here to stay aligned.
+    The mask is `branch.sampled_mask` except that length-truncated sampled nodes are
+    excluded and a sampled node shared by several branches (a mid-trajectory fork) is
+    trainable only in the first branch containing it; later branches carry its tokens as
+    context (mask False). Branches left with no trainable tokens are skipped, so consumers
+    pairing branches with `trace_to_samples` output (e.g. echo's observation weighting)
+    must filter through here to stay aligned.
     """
+    length_finished_nodes: set[int] = set()
+    for call in trace.calls:
+        if call.node is not None and call.finish_reason == "length":
+            node = trace.nodes[call.node]
+            if node.sampled:
+                length_finished_nodes.add(id(node))
+
     trained_nodes: set[int] = set()
     for branch in trace.branches:
         mask: list[bool] = []
         for node in branch.nodes:
-            if node.sampled and any(node.mask) and id(node) in trained_nodes:
+            if id(node) in length_finished_nodes:
+                mask.extend([False] * len(node.mask))
+            elif node.sampled and any(node.mask) and id(node) in trained_nodes:
                 mask.extend([False] * len(node.mask))
             else:
                 if node.sampled and any(node.mask):
@@ -103,8 +113,8 @@ def trace_to_samples(
     out. Errored rollouts are dropped upstream (`TrainSink.process_rollout`), so no error
     handling happens here. A branch carrying images also gets `mm_kwargs` (the concatenated
     pixel tensors) and `mm_token_type_ids` (the renderer's `mm_token_type_id_map` applied to
-    the branch tokens). Branches with no sampled tokens (e.g. an openai client carrying none)
-    yield nothing.
+    the branch tokens). Branches with no trainable tokens (e.g. an openai client carrying
+    none or a branch containing only length-truncated sampled nodes) yield nothing.
     """
     samples: list[TrainingSample] = []
     for branch, mask in iter_trainable_branches(trace):

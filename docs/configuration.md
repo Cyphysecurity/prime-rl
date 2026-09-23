@@ -197,6 +197,22 @@ Everything environment lives under the `env` block (verifiers' `[env]` shape): `
 
 The same taskset can appear multiple times across train and eval (or with different settings) — useful for evaluating on a held-out split or comparing two configurations side by side. When it is reused, set a distinct `name` on each entry; `name` defaults to the taskset id and must be unique across all envs in the same group.
 
+Finite train environments can opt into checkpointed adaptive task sampling:
+
+```toml
+[orchestrator.train.source.adaptive_task_sampling]
+uniform_floor = 0.2
+min_samples_per_task = 1
+```
+
+After initial coverage, draws mix a task-uniform floor with app/difficulty
+stratification and observed reward variance, nonzero rate, approval rate, and
+last-seen age. Native v1 tasks provide `repo_name` (or `app`) and `difficulty`
+in task data. Legacy environments instead set `metadata_path` to an exact
+task-indexed JSONL sidecar containing `task_idx`, `app`, and `difficulty`.
+Sampling feedback and sampled/admitted/trainable exposure counters are restored
+with the orchestrator checkpoint; metadata or sampler-config drift is rejected.
+
 ### Environment Variables
 
 OS environment variables exported into launched component process(es). In `rl` configs, top-level `[env_vars]` applies to trainer, inference, and orchestrator:

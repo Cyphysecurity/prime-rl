@@ -23,12 +23,11 @@ async def setup_policy_inference_pool(*, config: OrchestratorConfig, tokenizer):
     """Build the live policy inference pool + matching renderer. Returns
     ``(renderer, inference_pool)``.
 
-    Training is renderer-only: the renderer object is the canonical
-    messages → token ids path (sft backfill, opsd scoring prefixes, echo role
-    attribution) and is always built. The renderer-client sampling path is
-    wired onto the pool; when no train env samples from the live policy the
-    renderer is still kept for client-side tokenization and the pool's evals
-    use plain chat-completions."""
+    Policy sampling is renderer-only for both training and evaluation: the
+    renderer object is the canonical messages → token ids path (generation
+    prefix, sft backfill, opsd scoring prefixes, and echo role attribution).
+    It is always built, even when no train env samples from the live policy.
+    """
     from renderers.base import create_renderer
 
     client_config = config.model.client
@@ -43,7 +42,7 @@ async def setup_policy_inference_pool(*, config: OrchestratorConfig, tokenizer):
         client_config,
         model_name=model_name,
         train_client_type="renderer",
-        eval_client_type="openai_chat_completions",
+        eval_client_type="renderer",
         renderer_config=config.renderer,
         pool_size=config.pool_size,
     )

@@ -142,12 +142,13 @@ class Rollout(vf.Trace[DataT], Generic[DataT]):
 
 @dataclass
 class TrainBatch:
-    """``rollouts`` is the observation window since the last ship — every rollout of every group
-    finalized in that span (errored + filtered included; rollouts of still-incomplete groups wait
-    for a later window). Its ``.effective`` / ``.metrics`` views drive logging. ``samples`` is the
-    trainer-bound payload (the shipped cohort's post-filter survivors) — an empty list means nothing
-    ships, which would stall the trainer. Trainable counts derive from ``rollouts.effective``
-    (``r.is_trainable``) and token totals from ``samples``, so neither is carried as a field."""
+    """``rollouts`` is the shipment's observation window: dropped observations accumulated
+    since the prior shipment (errored, censored, filtered, or auxiliary) plus exactly the clean
+    cohort whose samples ship now. Clean overflow remains queued for the later batch where it
+    actually ships. Its ``.effective`` / ``.metrics`` views drive logging. ``samples`` is the
+    trainer-bound payload — an empty list means nothing ships, which would stall the trainer.
+    Trainable counts derive from ``rollouts.effective`` (``r.is_trainable``) and token totals from
+    ``samples``, so neither is carried as a field."""
 
     rollouts: TrainRollouts
     samples: list[TrainingSample]

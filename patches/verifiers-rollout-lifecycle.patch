@@ -1,0 +1,532 @@
+diff --git a/tests/v1/fixtures/echo_v0.py b/tests/v1/fixtures/echo_v0.py
+index b16d021ef..20fe17bbc 100644
+--- a/tests/v1/fixtures/echo_v0.py
++++ b/tests/v1/fixtures/echo_v0.py
+@@ -19,7 +19,15 @@ def _key(text: str) -> str:
+ 
+ 
+ def load_environment(phrase: str = PHRASE) -> vf.Environment:
+-    dataset = Dataset.from_list([{"question": phrase, "answer": phrase, "info": {}}])
++    dataset = Dataset.from_list(
++        [
++            {
++                "question": phrase,
++                "answer": phrase,
++                "info": {"legacy_trace_marker": "preserved"},
++            }
++        ]
++    )
+     parser = vf.Parser()
+ 
+     def echoed(parser, completion, answer, **kwargs) -> float:
+diff --git a/tests/v1/test_legacy.py b/tests/v1/test_legacy.py
+index dbda9cf8b..16095f70c 100644
+--- a/tests/v1/test_legacy.py
++++ b/tests/v1/test_legacy.py
+@@ -29,6 +29,7 @@ async def test_v0_single_turn_matches_v1_shape(run_v0, run_v1, tmp_path):
+     assert v0.nodes  # the bridge populated the message graph
+     assert v0.num_turns == 1
+     assert isinstance(v0.reward, float)
++    assert v0.info["legacy_trace_marker"] == "preserved"
+     assert _shape(v0) == _shape(v1)
+ 
+ 
+diff --git a/tests/v1/test_serve_cancellation.py b/tests/v1/test_serve_cancellation.py
+new file mode 100644
+index 000000000..b7621ceda
+--- /dev/null
++++ b/tests/v1/test_serve_cancellation.py
+@@ -0,0 +1,169 @@
++import asyncio
++import contextlib
++from unittest.mock import AsyncMock
++
++import pytest
++import zmq
++import zmq.asyncio
++
++from verifiers.v1.serve.client import EnvClient
++from verifiers.v1.serve.pool import EnvServerPool
++from verifiers.v1.serve.server import EnvServer
++from verifiers.v1.serve.types import InfoRequest, InfoResponse
++
++
++class _BlockingEnvServer(EnvServer):
++    """Small real-ZMQ server whose one request blocks until cancellation."""
++
++    def __init__(self):
++        self.taskset_id = "cancel-test"
++        self.num_tasks = 1
++        self.requires_group_scoring = False
++        self._clients = {}
++        self.started = asyncio.Event()
++        self.cancelled = asyncio.Event()
++        self.ctx = zmq.asyncio.Context()
++        self.frontend = self.ctx.socket(zmq.ROUTER)
++        self.frontend.setsockopt(zmq.ROUTER_MANDATORY, 1)
++        self.frontend.setsockopt(zmq.LINGER, 0)
++        self.frontend.bind("tcp://127.0.0.1:0")
++        self.address = self.frontend.getsockopt_string(zmq.LAST_ENDPOINT)
++
++    def serving(self):
++        return contextlib.nullcontext()
++
++    async def _handle(self, client_id, request_id, method, payload):
++        self.started.set()
++        try:
++            await asyncio.Future()
++        finally:
++            self.cancelled.set()
++
++
++@pytest.mark.asyncio
++async def test_client_cancellation_sends_cancel_frame_for_same_request():
++    client = EnvClient()
++    request_sent = asyncio.Event()
++
++    async def send(frames):
++        if frames[1] != b"cancel":
++            request_sent.set()
++
++    client.socket.send_multipart = AsyncMock(side_effect=send)
++    client._ensure_receiver = lambda: None
++    task = asyncio.create_task(client._request(InfoRequest(), InfoResponse))
++    try:
++        await request_sent.wait()
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++
++        calls = client.socket.send_multipart.await_args_list
++        request_id = calls[0].args[0][0]
++        assert calls[0].args[0][1] == b"info"
++        assert calls[1].args[0] == [request_id, b"cancel", b""]
++        assert not client._pending
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_client_timeout_sends_cancel_frame_for_same_request():
++    client = EnvClient()
++    client.socket.send_multipart = AsyncMock()
++    client._ensure_receiver = lambda: None
++    try:
++        with pytest.raises(asyncio.TimeoutError):
++            await client._request(InfoRequest(), InfoResponse, timeout=0.001)
++
++        calls = client.socket.send_multipart.await_args_list
++        request_id = calls[0].args[0][0]
++        assert calls[1].args[0] == [request_id, b"cancel", b""]
++        assert not client._pending
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_server_cancel_removes_and_cancels_matching_inflight_task():
++    client_id = b"client"
++    request_id = b"request"
++    task = asyncio.create_task(asyncio.sleep(60))
++    tasks = {(client_id, request_id): task}
++
++    assert EnvServer._cancel_inflight(tasks, client_id, request_id)
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++    assert task.cancelled()
++    assert tasks == {}
++
++
++@pytest.mark.asyncio
++async def test_real_zmq_client_cancel_stops_server_request_task():
++    server = _BlockingEnvServer()
++    server_task = asyncio.create_task(server.run())
++    client = EnvClient(server.address)
++    request = asyncio.create_task(client.info())
++    try:
++        await asyncio.wait_for(server.started.wait(), timeout=2)
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await asyncio.wait_for(server.cancelled.wait(), timeout=2)
++    finally:
++        if not request.done():
++            request.cancel()
++            with contextlib.suppress(asyncio.CancelledError):
++                await request
++        await client.close()
++        server_task.cancel()
++        await server_task
++
++
++@pytest.mark.asyncio
++async def test_pool_forwards_cancel_to_owning_worker_and_releases_slots():
++    worker = {"dealer": AsyncMock(), "active": 5}
++    pending = {
++        b"request": {
++            "client_id": b"client",
++            "worker": worker,
++            "rollout_slots": 3,
++        }
++    }
++
++    released = await EnvServerPool._forward_cancel(
++        pending,
++        b"client",
++        b"request",
++    )
++
++    assert released == 3
++    assert worker["active"] == 2
++    assert pending == {}
++    worker["dealer"].send_multipart.assert_awaited_once_with(
++        [b"request", b"cancel", b""]
++    )
++
++
++@pytest.mark.asyncio
++async def test_pool_rejects_cancel_from_different_client_identity():
++    worker = {"dealer": AsyncMock(), "active": 1}
++    pending = {
++        b"request": {
++            "client_id": b"owner",
++            "worker": worker,
++            "rollout_slots": 1,
++        }
++    }
++
++    released = await EnvServerPool._forward_cancel(
++        pending,
++        b"other-client",
++        b"request",
++    )
++
++    assert released == 0
++    assert worker["active"] == 1
++    assert b"request" in pending
++    worker["dealer"].send_multipart.assert_not_awaited()
+diff --git a/tests/v1/test_trace.py b/tests/v1/test_trace.py
+index 79e9390e3..749e498c5 100644
+--- a/tests/v1/test_trace.py
++++ b/tests/v1/test_trace.py
+@@ -7,6 +7,7 @@ import json
+ 
+ import verifiers.v1 as vf
+ from verifiers.v1.graph import MessageNode
++from verifiers.v1.legacy import _v1_stop_condition
+ from verifiers.v1.types import AssistantMessage, UserMessage
+ 
+ 
+@@ -93,3 +94,65 @@ def test_wire_trace_round_trip():
+ 
+     # the env-server wire form (a plain model_dump) loads too
+     assert vf.WireTrace.model_validate(tr.model_dump()).num_branches == 2
++
++
++def test_resolved_intermediate_length_keeps_known_terminal_outcome_effective():
++    trace = vf.Trace(
++        agent=vf.AgentInfo(config=vf.AgentConfig()),
++        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="q")),
++        nodes=[
++            MessageNode(
++                message=AssistantMessage(content=""),
++                sampled=True,
++            )
++        ],
++        calls=[vf.ModelCall(node=0, finish_reason="length")],
++        info={
++            "resolved_generation_truncation": {
++                "count": 1,
++                "reason": "unclosed_private_reasoning",
++            }
++        },
++        stop_condition="has_final_env_response",
++    )
++
++    assert trace.calls[-1].finish_reason == "length"
++    assert trace.is_truncated is False
++    assert (
++        _v1_stop_condition(
++            {
++                "is_truncated": True,
++                "stop_condition": "has_final_env_response",
++                "info": trace.info,
++            }
++        )
++        == "has_final_env_response"
++    )
++
++
++def test_resolved_length_marker_does_not_override_a_framework_timeout():
++    trace = vf.Trace(
++        agent=vf.AgentInfo(config=vf.AgentConfig()),
++        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="q")),
++        nodes=[
++            MessageNode(
++                message=AssistantMessage(content=""),
++                sampled=True,
++            )
++        ],
++        calls=[vf.ModelCall(node=0, finish_reason="length")],
++        info={"resolved_generation_truncation": {"count": 1}},
++        stop_condition="harness_timeout",
++    )
++
++    assert trace.is_truncated is True
++    bridged_stop = _v1_stop_condition(
++        {
++            "is_truncated": True,
++            "stop_condition": "timeout_reached",
++            "info": trace.info,
++        }
++    )
++    assert trace.model_copy(
++        update={"stop_condition": bridged_stop, "calls": []}
++    ).is_truncated
+diff --git a/verifiers/envs/multiturn_env.py b/verifiers/envs/multiturn_env.py
+index a8e7329fc..7861385ef 100644
+--- a/verifiers/envs/multiturn_env.py
++++ b/verifiers/envs/multiturn_env.py
+@@ -80,6 +80,7 @@ class MultiTurnEnv(vf.Environment):
+     def mark_timed_out(self, state: State) -> None:
+         state["timed_out"] = True
+         state["is_completed"] = True
++        state["is_truncated"] = True
+         state["stop_condition"] = "timeout_reached"
+ 
+     @vf.stop
+diff --git a/verifiers/v1/legacy.py b/verifiers/v1/legacy.py
+index be36b3a91..0f3f0e8fa 100644
+--- a/verifiers/v1/legacy.py
++++ b/verifiers/v1/legacy.py
+@@ -237,9 +237,23 @@ def _v1_stop_condition(out: dict) -> str | None:
+     """The v1 stop condition for a v0 rollout. When v0 flagged the rollout truncated, return a
+     name in v1's truncation vocabulary so ``Trace.is_truncated`` derives ``True`` — mapping the
+     known v0 stop names and falling back to ``max_output_tokens`` for the rest. An untruncated
+-    rollout keeps its v0 stop condition unchanged."""
++    rollout keeps its v0 stop condition unchanged.
++
++    A multiturn environment can explicitly consume a length-capped intermediate
++    action and still observe a terminal policy outcome. Such environments retain
++    the raw per-turn ``finish_reason="length"`` for auditability and publish a
++    ``resolved_generation_truncation`` record in Trace.info. Preserve their
++    terminal stop name; the Trace property applies the same narrow override.
++    """
+     stop = out.get("stop_condition")
+-    if not out.get("is_truncated"):
++    info = out.get("info") if isinstance(out.get("info"), dict) else {}
++    resolved = info.get("resolved_generation_truncation")
++    resolved_terminal = (
++        stop == "has_final_env_response"
++        and isinstance(resolved, dict)
++        and int(resolved.get("count", 0) or 0) > 0
++    )
++    if not out.get("is_truncated") or resolved_terminal:
+         return stop
+     return _V0_TO_V1_TRUNCATION_STOP.get(stop, "max_output_tokens")
+ 
+@@ -386,11 +400,11 @@ class LegacyEnvServer(EnvServer):
+ 
+     def _v0_client(self, client_config: ClientConfig, model: str):
+         """Translate a v1 ``ClientConfig`` into a v0 client (cached). A renderer config
+-        (token-in/out, training) builds a v0 renderer client whose tokenizer is pinned to
+-        ``renderer_model_name`` (the base model) so a LoRA adapter name — served only for
+-        sampling — never drives tokenizer loading. An OpenAI config (chat-completions, eval)
+-        builds a v0 chat-completions client. The per-request ``model`` selects the sampling
+-        target in ``run_rollout``."""
++        (token-in/out policy sampling for train or eval) builds a v0 renderer client whose
++        tokenizer is pinned to ``renderer_model_name`` (the base model) so a LoRA adapter
++        name — served only for sampling — never drives tokenizer loading. A plain OpenAI
++        config builds a v0 chat-completions client. The per-request ``model`` selects the
++        sampling target in ``run_rollout``."""
+         is_renderer = isinstance(client_config, TrainClientConfig)
+         renderer_model = (
+             client_config.renderer_model_name if is_renderer else None
+diff --git a/verifiers/v1/serve/client.py b/verifiers/v1/serve/client.py
+index 385ab35bd..70d491f19 100644
+--- a/verifiers/v1/serve/client.py
++++ b/verifiers/v1/serve/client.py
+@@ -68,6 +68,18 @@ class EnvClient:
+             if future is not None and not future.done():
+                 future.set_result(data)
+ 
++    async def send_cancel(self, request_id: str) -> None:
++        """Best-effort cancellation for a request already sent to the server.
++
++        Keep cancellation as a distinct method frame rather than merely
++        abandoning the local future: the server may be running an expensive
++        harness or provider request on the client's behalf.
++        """
++        try:
++            await self.socket.send_multipart([request_id.encode(), b"cancel", b""])
++        except zmq.ZMQError as e:
++            logger.warning("failed to send cancel for request %s: %s", request_id, e)
++
+     async def _request(
+         self,
+         request: BaseRequest,
+@@ -81,13 +93,26 @@ class EnvClient:
+         future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+         self._pending[request_id] = future
+         payload = msgpack.packb(request.model_dump(mode="json"), use_bin_type=True)
+-        await self.socket.send_multipart(
+-            [request_id.encode(), request.method.encode(), payload]
+-        )
+         try:
++            await self.socket.send_multipart(
++                [request_id.encode(), request.method.encode(), payload]
++            )
+             data = await asyncio.wait_for(future, timeout)
+-        except (TimeoutError, asyncio.CancelledError):
++        except TimeoutError:
+             self._pending.pop(request_id, None)
++            await self.send_cancel(request_id)
++            raise
++        except asyncio.CancelledError:
++            self._pending.pop(request_id, None)
++            # Once cancellation is caught, one cleanup await is allowed. A
++            # separately scheduled send also survives a repeated task.cancel().
++            cancel_send = asyncio.create_task(self.send_cancel(request_id))
++            try:
++                await asyncio.shield(cancel_send)
++            except asyncio.CancelledError:
++                cancel_send.add_done_callback(
++                    lambda task: None if task.cancelled() else task.exception()
++                )
+             raise
+         if response_type in (HealthResponse, InfoResponse):
+             response = response_type.model_validate(msgpack.unpackb(data, raw=False))
+diff --git a/verifiers/v1/serve/pool.py b/verifiers/v1/serve/pool.py
+index 6523a46b4..a4809e685 100644
+--- a/verifiers/v1/serve/pool.py
++++ b/verifiers/v1/serve/pool.py
+@@ -166,6 +166,25 @@ class EnvServerPool:
+     def _cap_str(self) -> str:
+         return "inf" if self.max_workers is None else str(self.max_workers)
+ 
++    @staticmethod
++    async def _forward_cancel(
++        pending: dict[bytes, dict],
++        client_id: bytes,
++        request_id: bytes,
++    ) -> int:
++        """Forward one authenticated cancel and release its broker slots."""
++        entry = pending.get(request_id)
++        # UUID request ids should already be globally unique, but still
++        # require the same ROUTER identity before allowing one client to
++        # cancel another's work.
++        if entry is None or entry["client_id"] != client_id:
++            return 0
++        worker = entry["worker"]
++        await worker["dealer"].send_multipart([request_id, b"cancel", b""])
++        pending.pop(request_id)
++        worker["active"] -= entry["rollout_slots"]
++        return entry["rollout_slots"]
++
+     async def run(self) -> None:
+         self._poller = zmq.asyncio.Poller()
+         self._poller.register(self.frontend, zmq.POLLIN)
+@@ -198,6 +217,12 @@ class EnvServerPool:
+                         await self.frontend.send_multipart(
+                             [client_id, request_id, _HEALTH]
+                         )
++                    elif method == b"cancel":
++                        in_flight -= await self._forward_cancel(
++                            pending,
++                            client_id,
++                            request_id,
++                        )
+                     else:
+                         # Pool capacity is measured in rollouts; one group request carries n.
+                         rollout_slots = 1
+diff --git a/verifiers/v1/serve/server.py b/verifiers/v1/serve/server.py
+index cfb5d7abd..5d2987180 100644
+--- a/verifiers/v1/serve/server.py
++++ b/verifiers/v1/serve/server.py
+@@ -177,6 +177,19 @@ class EnvServer:
+         except zmq.ZMQError as e:
+             logger.warning("failed to send response: %s", e)
+ 
++    @staticmethod
++    def _cancel_inflight(
++        tasks: dict[tuple[bytes, bytes], asyncio.Task],
++        client_id: bytes,
++        request_id: bytes,
++    ) -> bool:
++        """Cancel the exact client/request pair, if it is still running."""
++        task = tasks.pop((client_id, request_id), None)
++        if task is None:
++            return False
++        task.cancel()
++        return True
++
+     async def run(self) -> None:
+         logger.info(
+             "EnvServer up: taskset=%s address=%s tasks=%s group_scoring=%s",
+@@ -187,7 +200,7 @@ class EnvServer:
+         )
+         poller = zmq.asyncio.Poller()
+         poller.register(self.frontend, zmq.POLLIN)
+-        tasks: set[asyncio.Task] = set()
++        tasks: dict[tuple[bytes, bytes], asyncio.Task] = {}
+         # Shared servers and the interception live across requests in this worker.
+         async with self.serving():
+             try:
+@@ -202,16 +215,28 @@ class EnvServer:
+                         )
+                         continue
+                     client_id, request_id, method, payload = frames
++                    key = (client_id, request_id)
++                    if method == b"cancel":
++                        self._cancel_inflight(tasks, client_id, request_id)
++                        continue
+                     task = asyncio.create_task(
+                         self._handle(client_id, request_id, method, payload)
+                     )
+-                    tasks.add(task)
+-                    task.add_done_callback(tasks.discard)
++                    tasks[key] = task
++
++                    def discard(done: asyncio.Task, request_key=key) -> None:
++                        if tasks.get(request_key) is done:
++                            tasks.pop(request_key, None)
++
++                    task.add_done_callback(discard)
+             except (asyncio.CancelledError, KeyboardInterrupt):
+                 pass
+             finally:
+-                for task in tasks:
++                remaining = list(tasks.values())
++                for task in remaining:
+                     task.cancel()
++                if remaining:
++                    await asyncio.gather(*remaining, return_exceptions=True)
+                 for client in self._clients.values():
+                     with contextlib.suppress(Exception):
+                         await client.close()
+diff --git a/verifiers/v1/trace.py b/verifiers/v1/trace.py
+index 0ee0b792f..8bcd3eebd 100644
+--- a/verifiers/v1/trace.py
++++ b/verifiers/v1/trace.py
+@@ -405,6 +405,20 @@ class Trace(StrictBaseModel, Generic[DataT, StateT, AgentConfigT]):
+     @property
+     def is_truncated(self) -> bool:
+         """True for framework limits or a length-finished final response."""
++        resolved = (
++            self.info.get("resolved_generation_truncation")
++            if isinstance(self.info, dict)
++            else None
++        )
++        if (
++            self.stop_condition == "has_final_env_response"
++            and isinstance(resolved, dict)
++            and int(resolved.get("count", 0) or 0) > 0
++        ):
++            # The environment explicitly consumed the capped private-reasoning
++            # action and reached a known terminal policy outcome. Keep the raw
++            # node finish reason, but do not censor its observed reward.
++            return False
+         if self.stop_condition in (
+             "max_turns",
+             "max_input_tokens",

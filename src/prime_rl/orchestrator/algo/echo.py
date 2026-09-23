@@ -37,6 +37,7 @@ class EchoAlgorithm(GRPOAlgorithm):
     async def score_rollout(self, rollout: Rollout) -> None:
         # Observation weighting is rollout-local; the group-relative GRPO
         # baseline is inherited unchanged as ``score_group``.
+        await super().score_rollout(rollout)
         self._weight_observations(rollout)
 
     def _weight_observations(self, rollout: Rollout) -> None:

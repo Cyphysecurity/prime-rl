@@ -28,9 +28,9 @@ uses is an external OpenAI-compatible endpoint, declared inline on the
 algorithm that uses it (a :class:`FrozenModelConfig`). Model roles like
 "teacher" are algorithm-local vocabulary over these references; the pipeline
 branches on liveness alone. The trainer is algorithm-blind: the loss is a sum
-of three components (rl, ce, ref_kl), each normalized by its own global token
-count; per-token component weights ship on the wire and the trainer just
-executes them.
+of three components (rl, ce, ref_kl), each normalized by its own global
+averaging mass; per-token component and optional rollout-normalization weights
+ship on the wire and the trainer just executes them.
 """
 
 from typing import Annotated, Any, ClassVar, Literal, TypeAlias
@@ -110,6 +110,19 @@ class LinearLengthPenaltyConfig(BaseConfig):
 LengthPenaltyConfig: TypeAlias = LinearLengthPenaltyConfig
 
 
+class ReferenceAnchorConfig(BaseConfig):
+    """A frozen-reference KL regularizer evaluated on the same policy-sampled
+    action tokens as a GRPO update."""
+
+    teacher: FrozenModelConfig
+    """Externally hosted frozen checkpoint used to prefill-score each sampled
+    trajectory."""
+
+    weight: float = Field(..., gt=0, allow_inf_nan=False)
+    """Multiplier on the reference-KL component. Required so enabling an
+    anchor never silently chooses its strength."""
+
+
 class EchoRoleConfig(BaseConfig):
     """Echo CE supervision for one message role."""
 
@@ -175,6 +188,19 @@ class BaseAlgoConfig(BaseConfig):
     sampling: SamplingConfig = SamplingConfig()
     """Sampling component: which model generates train rollouts."""
 
+    loss_weight: float = Field(1.0, gt=0, allow_inf_nan=False)
+    """Multiplier on this algorithm's action-token loss component. The trainer
+    normalizes ``rl``, ``ce``, and ``ref_kl`` independently by their member
+    mass, so this is the coefficient that controls their relative
+    strength when algorithms are mixed across environments. ``1.0`` preserves
+    the unweighted single-algorithm path."""
+
+    loss_normalization: Literal["token", "rollout"] = "token"
+    """How each loss component is averaged. ``token`` preserves global
+    token averaging. ``rollout`` first averages each component over all of its
+    member tokens across every branch of one rollout, then averages those
+    rollout means globally."""
+
     @model_validator(mode="after")
     def validate_sampling_source(self):
         """The on-policy loss types (rl, ref_kl) need the live policy's own
@@ -200,12 +226,34 @@ class BaseAlgoConfig(BaseConfig):
 class GRPOAlgoConfig(BaseAlgoConfig):
     type: Literal["grpo"] = "grpo"
     """GRPO: scalar advantage = reward minus the per-group mean baseline,
-    consumed by the ``rl`` loss component on the rollout's action tokens."""
+    consumed by the ``rl`` loss component on the rollout's action tokens.
+    An optional ``reference_anchor`` adds frozen-reference KL on those same
+    tokens."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: LengthPenaltyConfig | None = None
     """Linear length penalty subtracted from each reward before the GRPO baseline (see ``LinearLengthPenaltyConfig``): a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max for that quantity. None disables it."""
+
+    advantage_normalization: Literal["none", "std"] = "none"
+    """Post-baseline group normalization. ``none`` preserves DR-GRPO's raw
+    centered rewards; ``std`` divides by the population standard deviation of
+    the centered group."""
+
+    advantage_epsilon: float = Field(1e-6, gt=0, allow_inf_nan=False)
+    """Minimum denominator for ``std`` normalization. Constant-reward groups
+    remain exactly zero."""
+
+    advantage_max_abs: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Optional absolute bound applied by increasing one shared group
+    denominator, rather than clipping individual advantages. This preserves
+    the zero-mean baseline while bounding every advantage. It can be combined
+    with either normalization mode."""
+
+    reference_anchor: ReferenceAnchorConfig | None = None
+    """Optional same-rollout frozen-reference KL anchor. Policy-sampled action
+    tokens keep their GRPO RL signal and additionally feed ``ref_kl`` against
+    ``teacher`` at the configured weight."""
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):
